@@ -21,7 +21,7 @@
 # WSL), else unknown-<random>.
 #
 # Installs (via the bert-helpers kit) to:
-#   ~/.local/share/bert-helpers/bin/bert-provision
+#   ~/.local/bin/bert-helpers/bin/bert-provision
 # and is referenced from the AI tool's settings.json SessionStart hooks.
 
 set -u
@@ -73,7 +73,9 @@ except Exception: print("")' 2>/dev/null)
 fi
 
 # --- identity ------------------------------------------------------------
-KIT_HOME="${HOME}/.local/share/bert-helpers"
+KIT_BIN="${HOME}/.local/bin/bert-helpers"
+KIT_ETC="${HOME}/.local/etc/bert-helpers"
+KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
 if [ -n "${BERT_NODE_IDENTITY:-}" ]; then
     identity=$(sanitize "$BERT_NODE_IDENTITY")
@@ -107,8 +109,8 @@ if [ -z "${identity:-}" ]; then
 fi
 
 # --- node config (best effort; defaults when absent) ----------------------
-outbox="${KIT_HOME}/outbox"
-node_json="${KIT_HOME}/node.json"
+outbox="${KIT_SHARE}/outbox"
+node_json="${KIT_ETC}/node.json"
 if [ -f "$node_json" ]; then
     if command -v python3 >/dev/null 2>&1; then
         cfg_outbox=$(python3 -c \

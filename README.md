@@ -9,14 +9,16 @@ drains the outbox).
 Spec: `bert-provision-spec.md` in the Bert docs note
 (Stabledog/notehub.default#20).
 
-## Layout
+## Layout (dotkit conventions)
 
 - `bin/bert-provision` — the hook script (bash, portable: Git Bash on
   Windows, bash on Unix). Installs to
-  `~/.local/share/bert-helpers/bin/bert-provision`.
-- `etc/node.json.template` — node config template (pipe URL, outbox
-  path). Copied to `~/.local/share/bert-helpers/node.json` on first
-  install; never overwritten afterwards.
+  `~/.local/bin/bert-helpers/bin/bert-provision`.
+- `~/.local/etc/bert-helpers/` — config: `node.json` (from
+  `etc/node.json.template` on first install, never overwritten),
+  `secret` (the hive secret, 0600, placed by dotkit install).
+- `~/.local/share/bert-helpers/` — state: `outbox/` (session report
+  queues), `daemon.lock`.
 - `etc/settings-snippet.{windows,unix}.json` — the SessionStart hook
   registration, merged (never overwritten) into the AI tool's
   settings.json by `install.sh`.

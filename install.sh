@@ -6,13 +6,15 @@
 set -u
 
 KIT_SRC="$(cd "$(dirname "$0")" && pwd)"
-KIT_HOME="${HOME}/.local/share/bert-helpers"
+KIT_BIN="${HOME}/.local/bin/bert-helpers"
+KIT_ETC="${HOME}/.local/etc/bert-helpers"
+KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
-mkdir -p "${KIT_HOME}/bin" "${KIT_HOME}/outbox"
-cp "${KIT_SRC}/bin/bert-provision" "${KIT_HOME}/bin/bert-provision"
-chmod +x "${KIT_HOME}/bin/bert-provision"
-[ -f "${KIT_HOME}/node.json" ] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_HOME}/node.json"
-chmod 600 "${KIT_HOME}/node.json" 2>/dev/null || true
+mkdir -p "${KIT_BIN}/bin" "${KIT_ETC}" "${KIT_SHARE}/outbox"
+cp "${KIT_SRC}/bin/bert-provision" "${KIT_BIN}/bin/bert-provision"
+chmod +x "${KIT_BIN}/bin/bert-provision"
+[ -f "${KIT_ETC}/node.json" ] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_ETC}/node.json"
+chmod 600 "${KIT_ETC}/node.json" 2>/dev/null || true
 
 # settings.json location: native Windows vs Unix
 if [ -n "${USERPROFILE:-}" ] && [ -d "${USERPROFILE}" ]; then
@@ -61,4 +63,4 @@ else
     cat "$SNIPPET"
 fi
 
-echo "installed to ${KIT_HOME}"
+echo "installed: bin -> ${KIT_BIN}, etc -> ${KIT_ETC}, share -> ${KIT_SHARE}"
