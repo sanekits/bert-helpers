@@ -64,3 +64,51 @@ else
 fi
 
 echo "installed: bin -> ${KIT_BIN}, etc -> ${KIT_ETC}, share -> ${KIT_SHARE}"
+
+if [[ "${1:-}" == "--daemon" ]]; then
+    # Residency for bert-daemon (stage 4). Idempotent-ish: re-running
+    # re-installs cleanly.
+    PY="${HOME}/.local/bin/python3"
+    if [[ ! -x "$PY" ]]; then
+        echo "ERROR: ${PY} not executable — dotkit python-setup missing?" >&2
+        exit 1
+    fi
+    DAEMON="${KIT_BIN}/bin/bert-daemon"
+    if [[ -n "${USERPROFILE:-}" ]] && [[ -d "${USERPROFILE}" ]]; then
+        PYW="$(dirname "$PY")/pythonw.exe"
+        [[ -x "$PYW" ]] || PYW="$PY"
+        echo "Windows: create the logon task with:"
+        echo "  schtasks /create /tn bert-daemon /tr \"\\\"${PYW}\\\" \\\"${DAEMON}\\\"\" /sc onlogon /f"
+    elif command -v systemctl >/dev/null 2>&1 \
+            && systemctl --user list-units >/dev/null 2>&1; then
+        mkdir -p "${HOME}/.config/systemd/user"
+        cat > "${HOME}/.config/systemd/user/bert-daemon.service" <<EOF
+[Unit]
+Description=Bert hive walk-in daemon
+After=network-online.target
+
+[Service]
+ExecStart=${PY} ${DAEMON}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+        systemctl --user daemon-reload
+        systemctl --user enable --now bert-daemon.service
+        echo "systemd user unit installed and started"
+    else
+        # cron @reboot (+ start now; cron alone waits for a reboot)
+        { crontab -l 2>/dev/null | grep -v "bert-helpers/bin/bert-daemon" || true
+          echo "@reboot ${PY} ${DAEMON}"
+        } | crontab -
+        echo "cron @reboot entry installed"
+        if ! pgrep -f "bert-helpers/bin/bert-daemon" >/dev/null 2>&1; then
+            nohup "${PY}" "${DAEMON}" >/dev/null 2>&1 &
+            echo "daemon started (pid $!)"
+        else
+            echo "daemon already running"
+        fi
+    fi
+fi

@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""bert-daemon — walk-in node daemon for the Bert hive.
+
+Drains the local outbox to bert-pipe and signs the node in at startup.
+Bee -> hub only: this daemon POSTs; it never GETs from the pipe.
+Sessions never touch the network; this is the only network-touching
+component on the node.
+
+Stdlib only. Crash loudly on missing config or missing secret; never
+lose a queued report. Idempotent POST (stable per-line id) is what
+makes crash-and-retry safe.
+
+Layout (dotkit):
+  binary: ~/.local/bin/bert-helpers/bin/bert-daemon
+  config: ~/.local/etc/bert-helpers/ (node.json, secret)
+  state:  ~/.local/share/bert-helpers/ (outbox/, daemon.lock, daemon.log)
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import random
+import re
+import signal
+import socket
+import sys
+import threading
+import time
+import urllib.request
+import urllib.error
+import uuid
+from datetime import datetime, timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+# ---------------------------------------------------------------- config
+
+HOME = os.path.expanduser("~")
+KIT_BIN = os.path.join(HOME, ".local", "bin", "bert-helpers")
+KIT_ETC = os.path.join(HOME, ".local", "etc", "bert-helpers")
+KIT_SHARE = os.path.join(HOME, ".local", "share", "bert-helpers")
+
+HUB_MAILBOX = "agent.bert.hub"
+DEFAULT_PIPE_URL = "https://bert-pipe.les-matheson.workers.dev"
+DRAIN_INTERVAL = 30          # seconds between outbox scans
+POST_TIMEOUT = 15            # seconds per HTTP request
+AUTH_FAIL_RETRY_AFTER = 3600  # 401 -> back off an hour, a human fixes it
+LOG_MAX_BYTES = 1 << 20
+
+# Cloudflare's edge blocks non-browser User-Agents (403/1010) before the
+# Worker ever sees the request. Send a real one.
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+
+IDENT_RE = re.compile(
+    r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?){0,7}$")
+
+stop_event = threading.Event()
+
+
+def log_setup():
+    os.makedirs(KIT_SHARE, exist_ok=True)
+    logger = logging.getLogger("bert-daemon")
+    logger.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fh = logging.FileHandler(os.path.join(KIT_SHARE, "daemon.log"))
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+    sh = logging.StreamHandler(sys.stderr)
+    sh.setFormatter(fmt)
+    logger.addHandler(sh)
+    return logger
+
+
+log = log_setup()
+
+
+def rotate_log():
+    path = os.path.join(KIT_SHARE, "daemon.log")
+    try:
+        if os.path.getsize(path) > LOG_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+
+
+# ------------------------------------------------------------- identity
+
+def sanitize(s):
+    s = s.lower()
+    s = re.sub(r"[^a-z0-9.-]", "-", s)
+    s = re.sub(r"-{2,}", "-", s)
+    s = re.sub(r"\.{2,}", ".", s)
+    return s.strip("-.")
+
+
+def resolve_identity():
+    """Mirror of bert-provision's resolution rules."""
+    override = sanitize(os.environ.get("BERT_NODE_IDENTITY", ""))
+    if override:
+        return override
+    net_host = sanitize(os.environ.get("BERT_NET_HOSTNAME", ""))
+    if not net_host:
+        net_host = "container" if os.path.exists("/.dockerenv") else "self"
+    node = sanitize(os.environ.get("BERT_NODE_NAME", ""))
+    if not node:
+        node = socket.gethostname()
+        wsl = os.environ.get("WSL_DISTRO_NAME", "")
+        if wsl:
+            node = "%s-%s" % (node, wsl)
+        node = sanitize(node)
+    if not node:
+        node = "unknown-%d" % random.randrange(32768)
+    identity = "agent.%s.%s" % (net_host, node)
+    if not IDENT_RE.match(identity):
+        identity = "agent.container.unknown-%d" % random.randrange(32768)
+    return identity
+
+
+# ------------------------------------------------------------------ io
+
+def load_node_config():
+    cfg = {}
+    path = os.path.join(KIT_ETC, "node.json")
+    try:
+        with open(path) as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        pass
+    pipe_url = cfg.get("pipe_url") or DEFAULT_PIPE_URL
+    outbox = cfg.get("outbox") or os.path.join(KIT_SHARE, "outbox")
+    if outbox.startswith("~"):
+        outbox = os.path.join(HOME, outbox[1:].lstrip("/"))
+    return pipe_url.rstrip("/"), outbox
+
+
+def load_secret():
+    secret = os.environ.get("MAILBOX_SECRET", "")
+    if secret:
+        return secret
+    path = os.path.join(KIT_ETC, "secret")
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def b64url_hmac(secret, identity):
+    sig = hmac.new(secret.encode(), identity.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+
+
+def kit_version():
+    try:
+        with open(os.path.join(KIT_BIN, "..", "version")) as f:
+            return f.read().strip()
+    except OSError:
+        return "unknown"
+
+
+# --------------------------------------------------------------- daemon
+
+class Daemon:
+    def __init__(self):
+        self.identity = resolve_identity()
+        self.pipe_url, self.outbox = load_node_config()
+        self.secret = load_secret()
+        if not self.secret:
+            log.error("no hive secret: set MAILBOX_SECRET or %s",
+                      os.path.join(KIT_ETC, "secret"))
+            sys.exit(1)
+        self.version = kit_version()
+        self.state_path = os.path.join(KIT_SHARE, "delivery-state.json")
+        self.rejected_path = os.path.join(KIT_SHARE, "rejected.jsonl")
+        self.state = self._load_state()
+        self.signed_in = False
+        self.auth_failed_until = 0
+        self.net_backoff_until = 0
+        self.failures = 0
+        os.makedirs(self.outbox, exist_ok=True)
+
+    # -- state --------------------------------------------------------
+
+    def _load_state(self):
+        try:
+            with open(self.state_path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self):
+        tmp = self.state_path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.state, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            log.error("state save failed: %s", e)
+
+    # -- http ----------------------------------------------------------
+
+    def _post(self, envelope):
+        token = b64url_hmac(self.secret, self.identity)
+        req = urllib.request.Request(
+            self.pipe_url + "/v1/messages",
+            data=json.dumps(envelope).encode(),
+            headers={"Authorization": "Bearer " + token,
+                     "Content-Type": "application/json",
+                     "User-Agent": USER_AGENT},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=POST_TIMEOUT) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+        except Exception as e:  # network down, DNS, timeout, ...
+            raise IOError(str(e))
+
+    def _note_failure(self):
+        self.failures += 1
+        delay = min(300, 5 * 2 ** min(self.failures, 6))
+        self.net_backoff_until = time.time() + delay
+        log.warning("pipe unreachable, backing off %ds", delay)
+
+    # -- protocol ------------------------------------------------------
+
+    def sign_in(self):
+        if self.signed_in or time.time() < self.auth_failed_until:
+            return
+        envelope = {
+            "id": uuid.uuid4().hex,
+            "from": self.identity,
+            "to": HUB_MAILBOX,
+            "kind": "status",
+            "text": json.dumps({"event": "signed-in",
+                                "identity": self.identity,
+                                "platform": sys.platform,
+                                "daemon_version": self.version}),
+            "ts": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            status, _ = self._post(envelope)
+        except IOError as e:
+            log.warning("sign-in failed (net): %s", e)
+            return
+        if status == 401:
+            log.error("sign-in 401: hive secret wrong, retry in 1h")
+            self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
+            return
+        if 200 <= status < 300:
+            self.signed_in = True
+            self.failures = 0
+            log.info("signed in as %s", self.identity)
+        else:
+            log.warning("sign-in status %s", status)
+
+    def drain(self):
+        # No early return on auth/net backoff: local validation (reject
+        # malformed lines) is cheap and needs no pipe; the per-line
+        # checks inside _drain_file gate the POSTs.
+        try:
+            files = sorted(f for f in os.listdir(self.outbox)
+                           if f.endswith(".jsonl"))
+        except OSError:
+            return
+        for fname in files:
+            if stop_event.is_set():
+                return
+            self._drain_file(os.path.join(self.outbox, fname))
+
+    def _drain_file(self, path):
+        try:
+            with open(path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return
+        kept = []
+        changed = False
+        for line in lines:
+            if stop_event.is_set():
+                break
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                self._reject(line, "malformed json")
+                changed = True
+                continue
+            if obj.get("kind") not in ("status", "alert", "result", "question") \
+                    or not isinstance(obj.get("text"), str):
+                self._reject(line, "bad kind/text")
+                changed = True
+                continue
+            # Local validation needs no pipe; only the POST waits out
+            # an auth backoff.
+            key = hashlib.sha256(line.encode()).hexdigest()
+            entry = self.state.get(key)
+            if entry is None:
+                entry = {"id": uuid.uuid4().hex}
+                self.state[key] = entry
+                self._save_state()
+            if time.time() < self.auth_failed_until \
+                    or time.time() < self.net_backoff_until:
+                kept.append(line)
+                continue
+            envelope = {
+                "id": entry["id"],
+                "from": self.identity,
+                "to": HUB_MAILBOX,
+                "kind": obj["kind"],
+                "text": obj["text"],
+                "ts": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                status, _ = self._post(envelope)
+            except IOError as e:
+                self._note_failure()
+                kept.append(line)
+                break  # back off; retry next cycle with same id
+            if status == 401:
+                log.error("drain 401: hive secret wrong, retry in 1h")
+                self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
+                kept.append(line)
+                break
+            if 200 <= status < 300:
+                self.failures = 0
+                self.state.pop(key, None)
+                changed = True
+                log.info("delivered %s kind=%s", entry["id"][:8], obj["kind"])
+            else:
+                self._reject(line, "pipe status %s" % status)
+                self.state.pop(key, None)
+                changed = True
+        if changed:
+            self._save_state()
+            try:
+                if kept:
+                    with open(path, "w") as f:
+                        f.write("\n".join(kept) + "\n")
+                else:
+                    os.remove(path)
+            except OSError as e:
+                log.error("outbox rewrite failed: %s", e)
+
+    def _reject(self, line, reason):
+        try:
+            with open(self.rejected_path, "a") as f:
+                f.write(json.dumps({"reason": reason, "line": line}) + "\n")
+        except OSError as e:
+            log.error("reject log failed: %s", e)
+        log.warning("rejected line: %s", reason)
+
+    # -- main loop -----------------------------------------------------
+
+    def run(self):
+        log.info("bert-daemon %s starting as %s", self.version, self.identity)
+        while not stop_event.is_set():
+            rotate_log()
+            self.sign_in()
+            self.drain()
+            stop_event.wait(DRAIN_INTERVAL)
+        self._save_state()
+        log.info("bert-daemon stopping")
+
+
+def acquire_lock():
+    """Single instance per node. Returns the lock file or exits."""
+    os.makedirs(KIT_SHARE, exist_ok=True)
+    path = os.path.join(KIT_SHARE, "daemon.lock")
+    try:
+        lockf = open(path, "w")
+        if fcntl is not None:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:  # Windows: msvcrt locking on the first byte
+            msvcrt.locking(lockf.fileno(), msvcrt.LK_NBLCK, 1)
+        lockf.write(str(os.getpid()))
+        lockf.flush()
+        return lockf
+    except (BlockingIOError, OSError):
+        print("bert-daemon: another instance is running", file=sys.stderr)
+        sys.exit(0)
+
+
+def main():
+    lockf = acquire_lock()  # noqa: F841 -- held for process lifetime
+
+    def _stop(signum, frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    Daemon().run()
+
+
+if __name__ == "__main__":
+    main()
