@@ -1,0 +1,1 @@
+{"hooks":{"SessionStart":[{"hooks":[{"command":"\"C:\\Program Files\\Git\\bin\\bash.exe\" -c $HOME/.local/share/bert-helpers/bin/bert-provision","type":"command"}],"matcher":"startup|resume|clear|compact"}]}}

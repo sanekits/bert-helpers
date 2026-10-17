@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# bert-provision — SessionStart provisioning hook for the Bert hive.
+#
+# Pure context injection: resolves this node's identity and injects the
+# reporting instructions into the session. No network I/O, no daemon
+# dependency, finishes in well under 2 s. On ANY failure: print nothing,
+# exit 0. A broken hook degrades to "no provisioning", never to a broken
+# session.
+#
+# Suppressions (by process identity / human intent — never by directory):
+#   BERT_IS_DELEGATE=1  set by Bert's dispatcher: this session IS a
+#                       dispatched delegate, already visible to Bert.
+#   BERT_NO_REPORT=1    set by the human: leave Bert uninformed about
+#                       this session (per-session; set persistently in the
+#                       machine env to opt a whole machine out).
+#
+# Identity: BERT_NODE_IDENTITY wins outright; otherwise
+# agent.<net-host>.<node> where net-host is BERT_NET_HOSTNAME, else
+# "self" on bare metal, else the literal "container"; node is
+# BERT_NODE_NAME, else the sanitized hostname (distro appended under
+# WSL), else unknown-<random>.
+#
+# Installs (via the bert-helpers kit) to:
+#   ~/.local/share/bert-helpers/bin/bert-provision
+# and is referenced from the AI tool's settings.json SessionStart hooks.
+
+set -u
+
+# --- suppressions -------------------------------------------------------
+[ "${BERT_IS_DELEGATE:-}" = "1" ] && exit 0
+[ "${BERT_NO_REPORT:-}" = "1" ] && exit 0
+
+# --- helpers ------------------------------------------------------------
+# Sanitize to mailbox-identity shape: lowercase alnum + dashes, no
+# leading/trailing dashes. (IDENT_RE on the pipe.)
+sanitize() {
+    printf '%s' "$1" \
+        | tr '[:upper:]' '[:lower:]' \
+        | tr -c 'a-z0-9.-' '-' \
+        | sed -e 's/-\{2,\}/-/g' -e 's/\.\{2,\}/./g' -e 's/^[-.]\+//' -e 's/[-.]\+$//'
+}
+
+# Minimal JSON string escaper (dependency-free; the block has no exotic
+# control chars, but belt and suspenders).
+json_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/\\r}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
+
+# --- session id (best effort; never fatal) -------------------------------
+session_id=""
+if [ ! -t 0 ]; then
+    hook_input=$(cat 2>/dev/null || true)
+    if [ -n "${hook_input:-}" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            session_id=$(printf '%s' "$hook_input" | python3 -c \
+                'import json,sys
+try: print(json.load(sys.stdin).get("session_id",""))
+except Exception: print("")' 2>/dev/null)
+        elif command -v jq >/dev/null 2>&1; then
+            session_id=$(printf '%s' "$hook_input" | jq -r '.session_id // ""' 2>/dev/null)
+        else
+            session_id=$(printf '%s' "$hook_input" \
+                | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -1)
+        fi
+    fi
+fi
+
+# --- identity ------------------------------------------------------------
+KIT_HOME="${HOME}/.local/share/bert-helpers"
+
+if [ -n "${BERT_NODE_IDENTITY:-}" ]; then
+    identity=$(sanitize "$BERT_NODE_IDENTITY")
+    [ -z "$identity" ] && identity=""
+fi
+
+if [ -z "${identity:-}" ]; then
+    # net-host segment
+    if [ -n "${BERT_NET_HOSTNAME:-}" ]; then
+        net_host=$(sanitize "$BERT_NET_HOSTNAME")
+    elif [ -f /.dockerenv ]; then
+        net_host="container"
+    else
+        net_host="self"
+    fi
+    [ -z "$net_host" ] && net_host="container"
+
+    # node segment
+    if [ -n "${BERT_NODE_NAME:-}" ]; then
+        node=$(sanitize "$BERT_NODE_NAME")
+    else
+        node=$(hostname 2>/dev/null || echo unknown)
+        if [ -n "${WSL_DISTRO_NAME:-}" ]; then
+            node="${node}-${WSL_DISTRO_NAME}"
+        fi
+        node=$(sanitize "$node")
+    fi
+    [ -z "$node" ] && node="unknown-$RANDOM"
+
+    identity="agent.${net_host}.${node}"
+fi
+
+# --- node config (best effort; defaults when absent) ----------------------
+outbox="${KIT_HOME}/outbox"
+node_json="${KIT_HOME}/node.json"
+if [ -f "$node_json" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        cfg_outbox=$(python3 -c \
+            'import json,sys
+try: print(json.load(open(sys.argv[1])).get("outbox",""))
+except Exception: print("")' "$node_json" 2>/dev/null)
+        [ -n "$cfg_outbox" ] && outbox=$cfg_outbox
+    fi
+    # (no jq/sed fallback: outbox override is a nicety, not a need)
+fi
+# expand a leading ~ (config authors shouldn't need $HOME)
+case "$outbox" in
+    "~"*) outbox="${HOME}${outbox#\~}" ;;
+esac
+mkdir -p "$outbox" 2>/dev/null || true
+
+# --- outbox file for this session ----------------------------------------
+if [ -n "$session_id" ]; then
+    outbox_file="${outbox}/$(sanitize "$session_id").jsonl"
+else
+    outbox_file="${outbox}/nosession-$(date +%s)-$$.jsonl"
+fi
+
+# --- the injected block ---------------------------------------------------
+block="Bert (Les's persistent personal agent) is reachable from this machine.
+Your node identity is \`${identity}\`.
+
+Report progress by appending to the local outbox
+${outbox_file} — one JSON object per line:
+{\"kind\": \"status|alert|result|question\", \"text\": \"...\"}.
+Write it with a real JSON encoder, never by string concatenation: the
+encoder escapes embedded newlines in \`text\` as \\n, so one object is
+always exactly one physical line no matter how long the report is.
+A background daemon will forward these to Bert; until it is installed
+they queue locally and nothing leaves this machine. Never attempt
+network I/O yourself — no curl, no sockets, no exceptions.
+
+Report when you start non-trivial work, hit a blocker, or finish. Don't
+wait to be asked. A result should carry the actual content, or say where
+you put it.
+
+The outbox is the only way to reach Bert. Bert is not a Claude Code
+session, so nothing here can message him directly. The channel is
+one-way: nothing comes back to this session. Don't wait for or promise
+a reply. Bert may act on a question later through a new task."
+
+# --- emit ---------------------------------------------------------------
+printf '{"additionalContext":"%s"}\n' "$(json_escape "$block")"
+exit 0
