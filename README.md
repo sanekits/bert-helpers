@@ -11,9 +11,17 @@ Spec: `bert-provision-spec.md` in the Bert docs note
 
 ## Layout (dotkit conventions)
 
+Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
+
+- `Dotkit` — marker file containing `bert-helpers`
+- `load-depends` — kit dependencies (`python-setup`)
+- `_symlinks_` — tools exported to PATH by dotkit setup
+- `version` — kit version
 - `bin/bert-provision` — the hook script (bash, portable: Git Bash on
   Windows, bash on Unix). Installs to
-  `~/.local/bin/bert-helpers/bin/bert-provision`.
+  `~/.local/bin/bert-helpers/bin/bert-provision`. Follows
+  `bashics/docs/BASH-CODING-STANDARD.prompt.md` (one documented
+  exception: no `set -e` — the hook contract requires exit 0 always).
 - `~/.local/etc/bert-helpers/` — config: `node.json` (from
   `etc/node.json.template` on first install, never overwritten),
   `secret` (the hive secret, 0600, placed by dotkit install).
@@ -22,7 +30,8 @@ Spec: `bert-provision-spec.md` in the Bert docs note
 - `etc/settings-snippet.{windows,unix}.json` — the SessionStart hook
   registration, merged (never overwritten) into the AI tool's
   settings.json by `install.sh`.
-- `install.sh` — idempotent installer: places the kit, merges the hook
+- `install.sh` — standalone idempotent installer (works outside a
+  dotkit realm too, e.g. containers): places the kit, merges the hook
   registration.
 
 ## Install

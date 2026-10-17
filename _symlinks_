@@ -1,0 +1,2 @@
+# Tools exported to PATH by dotkit setup
+bert-provision  # SessionStart provisioning hook (also called by absolute path)

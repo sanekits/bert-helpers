@@ -7,6 +7,10 @@
 # exit 0. A broken hook degrades to "no provisioning", never to a broken
 # session.
 #
+# NOTE on set -e: deliberately absent. The hook contract requires exit 0
+# on any failure, which `set -e` would violate. Every fallible step is
+# guarded individually instead.
+#
 # Suppressions (by process identity / human intent — never by directory):
 #   BERT_IS_DELEGATE=1  set by Bert's dispatcher: this session IS a
 #                       dispatched delegate, already visible to Bert.
@@ -25,117 +29,135 @@
 # and is referenced from the AI tool's settings.json SessionStart hooks.
 
 set -u
+set -o pipefail
 
-# --- suppressions -------------------------------------------------------
-[ "${BERT_IS_DELEGATE:-}" = "1" ] && exit 0
-[ "${BERT_NO_REPORT:-}" = "1" ] && exit 0
+#shellcheck disable=2154
+PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
+[[ -n "${DEBUGSH:-}" ]] && set -x
 
-# --- helpers ------------------------------------------------------------
-# Sanitize to mailbox-identity shape: lowercase alnum + dashes, no
-# leading/trailing dashes. (IDENT_RE on the pipe.)
-sanitize() {
-    printf '%s' "$1" \
-        | tr '[:upper:]' '[:lower:]' \
-        | tr -c 'a-z0-9.-' '-' \
-        | sed -e 's/-\{2,\}/-/g' -e 's/\.\{2,\}/./g' -e 's/^[-.]\+//' -e 's/[-.]\+$//'
-}
+scriptName="${scriptName:-"$(command readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"}"
+prog="$(basename "$0")"
 
-# Minimal JSON string escaper (dependency-free; the block has no exotic
-# control chars, but belt and suspenders).
-json_escape() {
-    local s=$1
-    s=${s//\\/\\\\}
-    s=${s//\"/\\\"}
-    s=${s//$'\n'/\\n}
-    s=${s//$'\r'/\\r}
-    s=${s//$'\t'/\\t}
-    printf '%s' "$s"
-}
-
-# --- session id (best effort; never fatal) -------------------------------
-session_id=""
-if [ ! -t 0 ]; then
-    hook_input=$(cat 2>/dev/null || true)
-    if [ -n "${hook_input:-}" ]; then
-        if command -v python3 >/dev/null 2>&1; then
-            session_id=$(printf '%s' "$hook_input" | python3 -c \
-                'import json,sys
-try: print(json.load(sys.stdin).get("session_id",""))
-except Exception: print("")' 2>/dev/null)
-        elif command -v jq >/dev/null 2>&1; then
-            session_id=$(printf '%s' "$hook_input" | jq -r '.session_id // ""' 2>/dev/null)
-        else
-            session_id=$(printf '%s' "$hook_input" \
-                | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-                | head -1)
-        fi
-    fi
-fi
-
-# --- identity ------------------------------------------------------------
 KIT_BIN="${HOME}/.local/bin/bert-helpers"
 KIT_ETC="${HOME}/.local/etc/bert-helpers"
 KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
-if [ -n "${BERT_NODE_IDENTITY:-}" ]; then
-    identity=$(sanitize "$BERT_NODE_IDENTITY")
-    [ -z "$identity" ] && identity=""
-fi
+{  # outer scope braces
 
-if [ -z "${identity:-}" ]; then
-    # net-host segment
-    if [ -n "${BERT_NET_HOSTNAME:-}" ]; then
-        net_host=$(sanitize "$BERT_NET_HOSTNAME")
-    elif [ -f /.dockerenv ]; then
-        net_host="container"
-    else
-        net_host="self"
-    fi
-    [ -z "$net_host" ] && net_host="container"
+    sanitize() {
+        # Mailbox-identity shape: lowercase alnum, dashes, dots; no
+        # leading/trailing separators. (IDENT_RE on the pipe.)
+        printf '%s' "$1" \
+            | tr '[:upper:]' '[:lower:]' \
+            | tr -c 'a-z0-9.-' '-' \
+            | sed -e 's/-\{2,\}/-/g' -e 's/\.\{2,\}/./g' \
+                  -e 's/^[-.]\+//' -e 's/[-.]\+$//'
+    }
 
-    # node segment
-    if [ -n "${BERT_NODE_NAME:-}" ]; then
-        node=$(sanitize "$BERT_NODE_NAME")
-    else
-        node=$(hostname 2>/dev/null || echo unknown)
-        if [ -n "${WSL_DISTRO_NAME:-}" ]; then
-            node="${node}-${WSL_DISTRO_NAME}"
+    json_escape() {
+        # Minimal JSON string escaper (dependency-free).
+        local s="$1"
+        s=${s//\\/\\\\}
+        s=${s//\"/\\\"}
+        s=${s//$'\n'/\\n}
+        s=${s//$'\r'/\\r}
+        s=${s//$'\t'/\\t}
+        printf '%s' "$s"
+    }
+
+    read_session_id() {
+        # Best effort; never fatal. Prints the session id or nothing.
+        local input="sid"
+        if [[ -t 0 ]]; then
+            return 0
         fi
-        node=$(sanitize "$node")
-    fi
-    [ -z "$node" ] && node="unknown-$RANDOM"
+        input="$(cat 2>/dev/null || true)"
+        if [[ -z "$input" ]]; then
+            return 0
+        fi
+        if command -v python3 >/dev/null 2>&1; then
+            printf '%s' "$input" | python3 -c \
+                'import json,sys
+try: print(json.load(sys.stdin).get("session_id",""))
+except Exception: print("")' 2>/dev/null
+        elif command -v jq >/dev/null 2>&1; then
+            printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null
+        else
+            printf '%s' "$input" \
+                | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -1
+        fi
+        return 0
+    }
 
-    identity="agent.${net_host}.${node}"
-fi
+    resolve_identity() {
+        # Prints the node identity.
+        local net_host node identity
+        if [[ -n "${BERT_NODE_IDENTITY:-}" ]]; then
+            identity="$(sanitize "$BERT_NODE_IDENTITY")"
+            if [[ -n "$identity" ]]; then
+                printf '%s' "$identity"
+                return 0
+            fi
+        fi
+        if [[ -n "${BERT_NET_HOSTNAME:-}" ]]; then
+            net_host="$(sanitize "$BERT_NET_HOSTNAME")"
+        elif [[ -f /.dockerenv ]]; then
+            net_host="container"
+        else
+            net_host="self"
+        fi
+        [[ -z "$net_host" ]] && net_host="container"
+        if [[ -n "${BERT_NODE_NAME:-}" ]]; then
+            node="$(sanitize "$BERT_NODE_NAME")"
+        else
+            node="$(hostname 2>/dev/null || printf 'unknown')"
+            if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
+                node="${node}-${WSL_DISTRO_NAME}"
+            fi
+            node="$(sanitize "$node")"
+        fi
+        [[ -z "$node" ]] && node="unknown-$RANDOM"
+        printf 'agent.%s.%s' "$net_host" "$node"
+        return 0
+    }
 
-# --- node config (best effort; defaults when absent) ----------------------
-outbox="${KIT_SHARE}/outbox"
-node_json="${KIT_ETC}/node.json"
-if [ -f "$node_json" ]; then
-    if command -v python3 >/dev/null 2>&1; then
-        cfg_outbox=$(python3 -c \
-            'import json,sys
+    outbox_dir() {
+        # Prints the outbox dir (node.json override or default).
+        local dir="${KIT_SHARE}/outbox" node_json="${KIT_ETC}/node.json" cfg=""
+        if [[ -f "$node_json" ]] && command -v python3 >/dev/null 2>&1; then
+            cfg="$(python3 -c \
+                'import json,sys
 try: print(json.load(open(sys.argv[1])).get("outbox",""))
-except Exception: print("")' "$node_json" 2>/dev/null)
-        [ -n "$cfg_outbox" ] && outbox=$cfg_outbox
+except Exception: print("")' "$node_json" 2>/dev/null)"
+            [[ -n "$cfg" ]] && dir="$cfg"
+        fi
+        case "$dir" in
+            "~"*) dir="${HOME}${dir#\~}" ;;
+        esac
+        printf '%s' "$dir"
+        return 0
+    }
+
+}
+
+main() {
+    [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && exit 0
+    [[ "${BERT_NO_REPORT:-}" == "1" ]] && exit 0
+
+    local identity session_id outbox outbox_file block
+    identity="$(resolve_identity)"
+    session_id="$(read_session_id)"
+    outbox="$(outbox_dir)"
+    mkdir -p "$outbox" 2>/dev/null || true
+
+    if [[ -n "$session_id" ]]; then
+        outbox_file="${outbox}/$(sanitize "$session_id").jsonl"
+    else
+        outbox_file="${outbox}/nosession-$(date +%s)-$$.jsonl"
     fi
-    # (no jq/sed fallback: outbox override is a nicety, not a need)
-fi
-# expand a leading ~ (config authors shouldn't need $HOME)
-case "$outbox" in
-    "~"*) outbox="${HOME}${outbox#\~}" ;;
-esac
-mkdir -p "$outbox" 2>/dev/null || true
 
-# --- outbox file for this session ----------------------------------------
-if [ -n "$session_id" ]; then
-    outbox_file="${outbox}/$(sanitize "$session_id").jsonl"
-else
-    outbox_file="${outbox}/nosession-$(date +%s)-$$.jsonl"
-fi
-
-# --- the injected block ---------------------------------------------------
-block="Bert (Les's persistent personal agent) is reachable from this machine.
+    block="Bert (Les's persistent personal agent) is reachable from this machine.
 Your node identity is \`${identity}\`.
 
 Report progress by appending to the local outbox
@@ -157,6 +179,12 @@ session, so nothing here can message him directly. The channel is
 one-way: nothing comes back to this session. Don't wait for or promise
 a reply. Bert may act on a question later through a new task."
 
-# --- emit ---------------------------------------------------------------
-printf '{"additionalContext":"%s"}\n' "$(json_escape "$block")"
-exit 0
+    printf '{"additionalContext":"%s"}\n' "$(json_escape "$block")"
+    exit 0
+}
+
+if [[ -z "${sourceMe:-}" ]]; then
+    main "$@"
+    exit
+fi
+command true
