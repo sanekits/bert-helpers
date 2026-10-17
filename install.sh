@@ -11,8 +11,10 @@ KIT_ETC="${HOME}/.local/etc/bert-helpers"
 KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
 mkdir -p "${KIT_BIN}/bin" "${KIT_ETC}" "${KIT_SHARE}/outbox"
-cp "${KIT_SRC}/bin/bert-provision" "${KIT_BIN}/bin/bert-provision"
-chmod +x "${KIT_BIN}/bin/bert-provision"
+for tool in bert-provision bert-daemon; do
+    cp "${KIT_SRC}/bin/${tool}" "${KIT_BIN}/bin/${tool}"
+    chmod +x "${KIT_BIN}/bin/${tool}"
+done
 [ -f "${KIT_ETC}/node.json" ] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_ETC}/node.json"
 chmod 600 "${KIT_ETC}/node.json" 2>/dev/null || true
 
