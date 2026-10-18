@@ -1,3 +1,4 @@
 # Tools exported to PATH by dotkit setup
 bert-provision  # SessionStart provisioning hook (also called by absolute path)
 bert-daemon  # walk-in node daemon (also launched by absolute path)
+bert-report  # queue a manual report to the hub

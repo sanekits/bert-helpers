@@ -11,7 +11,7 @@ KIT_ETC="${HOME}/.local/etc/bert-helpers"
 KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
 mkdir -p "${KIT_BIN}/bin" "${KIT_ETC}" "${KIT_SHARE}/outbox"
-for tool in bert-provision bert-daemon; do
+for tool in bert-provision bert-daemon bert-report; do
     cp "${KIT_SRC}/bin/${tool}" "${KIT_BIN}/bin/${tool}"
     chmod +x "${KIT_BIN}/bin/${tool}"
 done
