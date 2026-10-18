@@ -161,7 +161,7 @@ def b64url_hmac(secret, identity):
 
 def kit_version():
     try:
-        with open(os.path.join(KIT_BIN, "..", "version")) as f:
+        with open(os.path.join(KIT_BIN, "version")) as f:
             return f.read().strip()
     except OSError:
         return "unknown"
