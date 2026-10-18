@@ -18,6 +18,15 @@ done
 [ -f "${KIT_ETC}/node.json" ] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_ETC}/node.json"
 chmod 600 "${KIT_ETC}/node.json" 2>/dev/null || true
 
+# Register as a dotkit: copy kit metadata and run the standard setup so
+# _symlinks_ becomes ~/.local/bin/<tool> links (this is what puts
+# bert-report etc. on PATH; the hook and daemon use absolute paths).
+for f in Dotkit _symlinks_ version load-depends setup.sh; do
+    [ -f "${KIT_SRC}/${f}" ] && cp "${KIT_SRC}/${f}" "${KIT_BIN}/${f}"
+done
+chmod +x "${KIT_BIN}/setup.sh"
+bash "${KIT_BIN}/setup.sh"
+
 # settings.json location: native Windows vs Unix
 if [ -n "${USERPROFILE:-}" ] && [ -d "${USERPROFILE}" ]; then
     SETTINGS="${USERPROFILE}/.claude/settings.json"
