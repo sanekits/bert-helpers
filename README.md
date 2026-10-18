@@ -26,7 +26,8 @@ Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
   `etc/node.json.template` on first install, never overwritten),
   `secret` (the hive secret, 0600, placed by dotkit install).
 - `~/.local/share/bert-helpers/` — state: `outbox/` (session report
-  queues), `daemon.lock`.
+  queues; `*.jsonl.draining` is a queue the daemon has claimed and is
+  delivering), `daemon.lock`.
 - `etc/settings-snippet.{windows,unix}.json` — the SessionStart hook
   registration, merged (never overwritten) into the AI tool's
   settings.json by `install.sh`.

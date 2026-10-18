@@ -53,6 +53,8 @@ DRAIN_INTERVAL = 30          # seconds between outbox scans
 POST_TIMEOUT = 15            # seconds per HTTP request
 AUTH_FAIL_RETRY_AFTER = 3600  # 401 -> back off an hour, a human fixes it
 LOG_MAX_BYTES = 1 << 20
+DRAINING = ".draining"       # suffix of an outbox file the daemon has claimed
+CLAIM_SETTLE = 1.0           # seconds to let in-flight appends land after a claim
 
 # Cloudflare's edge blocks non-browser User-Agents (403/1010) before the
 # Worker ever sees the request. Send a real one.
@@ -267,9 +269,37 @@ class Daemon:
         # No early return on auth/net backoff: local validation (reject
         # malformed lines) is cheap and needs no pipe; the per-line
         # checks inside _drain_file gate the POSTs.
+        #
+        # Sessions append to <name>.jsonl at any time, so the daemon
+        # never rewrites that file. It claims it first: an atomic rename
+        # to <name>.jsonl.draining, after which new appends create a
+        # fresh <name>.jsonl. Only the .draining file is read and
+        # rewritten. A name with a .draining file still pending (kept
+        # lines, or a crash) is not claimed again until that file is
+        # gone, so order holds and nothing is overwritten. Leftover
+        # .draining files from a previous run are drained like any other.
+        try:
+            names = os.listdir(self.outbox)
+        except OSError:
+            return
+        claimed = False
+        for fname in sorted(names):
+            if not fname.endswith(".jsonl") or fname + DRAINING in names:
+                continue
+            src = os.path.join(self.outbox, fname)
+            try:
+                os.replace(src, src + DRAINING)
+                claimed = True
+            except OSError:
+                pass  # Windows: a writer has it open; next cycle
+        if claimed:
+            # A writer that opened the file just before the rename still
+            # holds the old handle and writes into .draining. Give it
+            # time to finish before reading.
+            stop_event.wait(CLAIM_SETTLE)
         try:
             files = sorted(f for f in os.listdir(self.outbox)
-                           if f.endswith(".jsonl"))
+                           if f.endswith(".jsonl" + DRAINING))
         except OSError:
             return
         for fname in files:
@@ -278,6 +308,7 @@ class Daemon:
             self._drain_file(os.path.join(self.outbox, fname))
 
     def _drain_file(self, path):
+        """Drain a claimed (.draining) file. The daemon is its only writer."""
         try:
             with open(path) as f:
                 lines = f.read().splitlines()
@@ -345,8 +376,10 @@ class Daemon:
             self._save_state()
             try:
                 if kept:
-                    with open(path, "w") as f:
+                    tmp = path + ".tmp"
+                    with open(tmp, "w") as f:
                         f.write("\n".join(kept) + "\n")
+                    os.replace(tmp, path)
                 else:
                     os.remove(path)
             except OSError as e:
