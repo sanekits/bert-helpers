@@ -37,6 +37,20 @@ def outbox_dir():
     return outbox
 
 
+def queue(obj):
+    """Append one outbox line for obj; return the file it went to.
+
+    bert-note imports this, so every hand-run tool shares one writer.
+    """
+    outbox = outbox_dir()
+    os.makedirs(outbox, exist_ok=True)
+    line = json.dumps(obj)
+    path = os.path.join(outbox, "manual.jsonl")
+    with open(path, "a") as f:
+        f.write(line + "\n")
+    return path
+
+
 def main():
     ap = argparse.ArgumentParser(description="Queue a report for the Bert hub.")
     ap.add_argument("-k", "--kind", default="status", choices=KINDS)
@@ -52,12 +66,7 @@ def main():
     text = text.strip("\n")
     if not text:
         ap.error("empty text")
-    outbox = outbox_dir()
-    os.makedirs(outbox, exist_ok=True)
-    line = json.dumps({"kind": args.kind, "text": text})
-    path = os.path.join(outbox, "manual.jsonl")
-    with open(path, "a") as f:
-        f.write(line + "\n")
+    path = queue({"kind": args.kind, "text": text})
     print("queued to %s" % path)
 
 

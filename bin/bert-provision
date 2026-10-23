@@ -142,6 +142,17 @@ except Exception: print("")' "$node_json" 2>/dev/null)"
 }
 
 main() {
+    case "${1:-}" in
+        -h|--help)
+            cut -c 17- <<'EOF'
+                bert-provision — SessionStart provisioning hook for the Bert hive.
+                The AI tool runs it at session start; you don't run it by hand.
+                It prints the session's reporting instructions as hook JSON.
+                See bert-ws for this node's identity.
+EOF
+            exit 0
+            ;;
+    esac
     [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && exit 0
     [[ "${BERT_NO_REPORT:-}" == "1" ]] && exit 0
 

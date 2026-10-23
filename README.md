@@ -15,7 +15,9 @@ Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
 
 - `Dotkit` — marker file containing `bert-helpers`
 - `load-depends` — kit dependencies (`python-setup`)
-- `_symlinks_` — tools exported to PATH by dotkit setup
+- `_symlinks_` — tools exported to PATH by dotkit setup, with the
+  glosses `bert-helpers-help` prints
+- `description` — kit one-liner for `bert-helpers-help`
 - `version` — kit version
 - `bin/bert-provision` — the hook script (bash, portable: Git Bash on
   Windows, bash on Unix). Installs to
@@ -23,7 +25,8 @@ Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
   `bashics/docs/BASH-CODING-STANDARD.prompt.md` (one documented
   exception: no `set -e` — the hook contract requires exit 0 always).
 - `~/.local/etc/bert-helpers/` — config: `node.json` (from
-  `etc/node.json.template` on first install, never overwritten),
+  `etc/node.json.template` on first install, never overwritten by
+  install; `bert-ws name` sets its `name` key),
   `secret` (the hive secret, 0600, placed by dotkit install).
 - `~/.local/share/bert-helpers/` — state: `outbox/` (session report
   queues; `*.jsonl.draining` is a queue the daemon has claimed and is
@@ -43,6 +46,28 @@ Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
 
 On a fresh machine the hook fires from the *next* session (settings
 merged during a session take effect then).
+
+## Hand-run tools
+
+Names and UX match bbert-helpers (`bbert-note` → `bert-note`, and so
+on), so the same muscle memory works on both. `bert-helpers-help` lists
+them; `<tool> -h` gives details.
+
+- `bert-note "text"` / `echo text | bert-note` / `bert-note` (type,
+  Ctrl-D sends), optionally `--thread <id>`: queues a `note` line (a
+  directive from the human at the shell) with the thread and the local
+  user.
+- `bert-ws show | name "<text>" | list`: this node's id and display
+  name. `tree`, `path` and `repo` print as gaps: bert identity is per
+  node, not per workspace tree.
+- `bert-report -k <kind> -t "text"`: queues a session-style report.
+
+## Outbox line format
+
+One JSON object per line: `kind` (`status`, `alert`, `result`,
+`question`, or `note`) and `text`, plus optional `thread` (a
+bert-thread id) and `user`. bert-daemon forwards `thread` and `user`
+in the envelope and rejects lines where they're malformed.
 
 ## Environment
 
