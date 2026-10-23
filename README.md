@@ -69,8 +69,11 @@ them; `<tool> -h` gives details.
 
 One JSON object per line: `kind` (`status`, `alert`, `result`,
 `question`, or `note`) and `text`, plus optional `thread` (a
-bert-thread id) and `user`. bert-daemon forwards `thread` and `user`
-in the envelope and rejects lines where they're malformed.
+bert-thread id), `user`, and `id` (the pipe's message-id rule,
+`[A-Za-z0-9._~-]{1,128}`). bert-daemon forwards `thread` and `user`
+in the envelope and rejects lines where they're malformed. With an id,
+the daemon posts under that id, so a writer that re-sends after a crash
+is delivered once. Without one, the daemon assigns a fresh id per line.
 
 ## Environment
 
@@ -90,14 +93,6 @@ in the envelope and rejects lines where they're malformed.
 `agent.<net-host>.<node>` — e.g. `agent.self.stablebeast`,
 `agent.stablebeast.music-tools`. See the spec for the full resolution
 rules.
-
-## Outbox lines
-
-One JSON object per line: `{"kind": "status|alert|result|question",
-"text": "..."}`, plus an optional `"id"` (the pipe's message-id rule,
-`[A-Za-z0-9._~-]{1,128}`). With an id, the daemon posts under that id, so
-a writer that re-sends after a crash is delivered once. Without one, the
-daemon assigns a fresh id per line.
 
 ## Tests
 
