@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""bert-note — send Bert a note from the shell, no AI session.
+
+Queues one `note` line in this node's outbox; bert-daemon delivers it.
+Same UX as bbert-note:
+
+  bert-note "rebuild the junkyard image tonight"
+  echo "text" | bert-note
+  bert-note --thread t-20261019-human-send-cli <<'EOF'
+  multi-line note
+  EOF
+  bert-note            # on a terminal: type the note, Ctrl-D sends
+
+A note is a directive from the human at the shell. bert-report is the
+other hand-run tool: it queues status/alert/result/question reports, the
+manual twin of session phone-home.
+"""
+
+import argparse
+import getpass
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+# bert-thread's ID_RE.
+THREAD_RE = re.compile(r"^t-\d{8}-[a-z0-9-]+$")
+
+
+def load_bert_report():
+    # Shares bert-report's outbox writer. Resolve our symlink from
+    # ~/.local/bin to find the sibling in the kit's bin/.
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                        "bert-report")
+    sys.dont_write_bytecode = True  # no __pycache__ in the kit's bin/
+    loader = importlib.machinery.SourceFileLoader("bert_report", path)
+    spec = importlib.util.spec_from_loader("bert_report", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def local_user():
+    try:
+        return getpass.getuser()
+    except Exception:
+        return ""
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="bert-note",
+        description="Send Bert a note from the shell, no AI session. "
+                    "Text comes from the arguments, else stdin; on a "
+                    "terminal, type the note and press Ctrl-D to send.")
+    ap.add_argument("text", nargs="*",
+                    help="note text (words are joined with spaces)")
+    ap.add_argument("--thread", metavar="ID",
+                    help="attach the note to a thread, "
+                         "e.g. t-20261019-human-send-cli")
+    args = ap.parse_args()
+    if args.thread is not None and not THREAD_RE.match(args.thread):
+        ap.error("bad thread id %r (want t-YYYYMMDD-slug)" % args.thread)
+    if args.text:
+        text = " ".join(args.text)
+    else:
+        if sys.stdin.isatty():
+            print("Type the note; Ctrl-D on an empty line sends it, "
+                  "Ctrl-C cancels.", file=sys.stderr)
+        try:
+            text = sys.stdin.read()
+        except KeyboardInterrupt:
+            print("\ncancelled, nothing sent", file=sys.stderr)
+            sys.exit(130)
+    text = text.strip("\n")
+    if not text.strip():
+        ap.error("empty note, nothing sent")
+    obj = {"kind": "note", "text": text}
+    if args.thread:
+        obj["thread"] = args.thread
+    user = local_user()
+    if user:
+        obj["user"] = user
+    path = load_bert_report().queue(obj)
+    if args.thread:
+        print("note queued on %s to %s" % (args.thread, path))
+    else:
+        print("note queued to %s" % path)
+
+
+if __name__ == "__main__":
+    main()

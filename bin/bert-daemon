@@ -65,6 +65,12 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 IDENT_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?){0,7}$")
 
+# Outbox line kinds. `note` is a human directive from bert-note; the
+# rest are session reports (bert-provision, bert-report).
+KINDS = ("status", "alert", "result", "question", "note")
+THREAD_RE = re.compile(r"^t-\d{8}-[a-z0-9-]+$")  # bert-thread's ID_RE
+USER_MAX = 64
+
 stop_event = threading.Event()
 
 
@@ -142,6 +148,16 @@ def load_node_config():
     if outbox.startswith("~"):
         outbox = os.path.join(HOME, outbox[1:].lstrip("/"))
     return pipe_url.rstrip("/"), outbox
+
+
+def load_node_name():
+    """The node's display name (set by bert-ws name), or ""."""
+    try:
+        with open(os.path.join(KIT_ETC, "node.json")) as f:
+            name = json.load(f).get("name")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return name if isinstance(name, str) else ""
 
 
 def load_secret():
@@ -245,6 +261,7 @@ class Daemon:
             "kind": "status",
             "text": json.dumps({"event": "signed-in",
                                 "identity": self.identity,
+                                "name": load_node_name(),
                                 "platform": sys.platform,
                                 "daemon_version": self.version}),
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -327,9 +344,21 @@ class Daemon:
                 self._reject(line, "malformed json")
                 changed = True
                 continue
-            if obj.get("kind") not in ("status", "alert", "result", "question") \
+            if obj.get("kind") not in KINDS \
                     or not isinstance(obj.get("text"), str):
                 self._reject(line, "bad kind/text")
+                changed = True
+                continue
+            # Optional fields, forwarded as-is: the thread a line belongs
+            # to, and the local user who wrote it (bert-note sets both).
+            if "thread" in obj and not (isinstance(obj["thread"], str)
+                                        and THREAD_RE.match(obj["thread"])):
+                self._reject(line, "bad thread")
+                changed = True
+                continue
+            if "user" in obj and not (isinstance(obj["user"], str)
+                                      and 0 < len(obj["user"]) <= USER_MAX):
+                self._reject(line, "bad user")
                 changed = True
                 continue
             # Local validation needs no pipe; only the POST waits out
@@ -352,6 +381,9 @@ class Daemon:
                 "text": obj["text"],
                 "ts": datetime.now(timezone.utc).isoformat(),
             }
+            for field in ("thread", "user"):
+                if field in obj:
+                    envelope[field] = obj[field]
             try:
                 status, _ = self._post(envelope)
             except IOError as e:
@@ -425,6 +457,9 @@ def acquire_lock():
 
 
 def main():
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(__doc__.strip())
+        return
     lockf = acquire_lock()  # noqa: F841 -- held for process lifetime
 
     def _stop(signum, frame):

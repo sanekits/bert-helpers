@@ -11,7 +11,7 @@ KIT_ETC="${HOME}/.local/etc/bert-helpers"
 KIT_SHARE="${HOME}/.local/share/bert-helpers"
 
 mkdir -p "${KIT_BIN}/bin" "${KIT_ETC}" "${KIT_SHARE}/outbox"
-for tool in bert-provision bert-daemon bert-report; do
+for tool in bert-provision bert-daemon bert-report bert-note bert-ws bert-helpers-help; do
     cp "${KIT_SRC}/bin/${tool}" "${KIT_BIN}/bin/${tool}"
     chmod +x "${KIT_BIN}/bin/${tool}"
 done
@@ -21,7 +21,7 @@ chmod 600 "${KIT_ETC}/node.json" 2>/dev/null || true
 # Register as a dotkit: copy kit metadata and run the standard setup so
 # _symlinks_ becomes ~/.local/bin/<tool> links (this is what puts
 # bert-report etc. on PATH; the hook and daemon use absolute paths).
-for f in Dotkit _symlinks_ version load-depends setup.sh; do
+for f in Dotkit _symlinks_ version load-depends description setup.sh; do
     [ -f "${KIT_SRC}/${f}" ] && cp "${KIT_SRC}/${f}" "${KIT_BIN}/${f}"
 done
 chmod +x "${KIT_BIN}/setup.sh"

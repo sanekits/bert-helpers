@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# bert-ws — this workspace's bert name: show | name "<text>" | list.
+#
+# Same commands as bbert-ws. In bert the workspace is the node: its id is
+# the node identity bert-provision resolves (agent.<net-host>.<node>),
+# and its name is a display label kept in node.json. The name is never
+# part of the identity, so renaming doesn't move the node's mailbox.
+#
+# bbert's tree, path and repo fields have no bert equivalent (identity is
+# per node, not per directory tree). show prints them as gaps rather than
+# inventing values; see sanekits/bert-helpers#7.
+#
+# Installs (via the bert-helpers kit) to:
+#   ~/.local/bin/bert-helpers/bin/bert-ws
+
+set -ue
+set -o pipefail
+
+#shellcheck disable=2154
+PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
+[[ -n "${DEBUGSH:-}" ]] && set -x
+
+scriptName="$(command readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+scriptDir="$(dirname -- "$scriptName")"
+
+NAME_MAX=64
+GAP="(none: bert identity is per node, not per workspace tree)"
+
+die() {
+    printf 'ERROR(bert-ws): %s\n' "$*" >&2
+    exit 1
+}
+
+# Identity resolution, KIT_ETC and json_escape come from bert-provision,
+# so bert-ws can never disagree with the hook about who this node is.
+#shellcheck disable=1091
+sourceMe=1 source "${scriptDir}/bert-provision" \
+    || die "cannot load ${scriptDir}/bert-provision"
+
+{  # outer scope braces
+
+    usage() {
+        cut -c 13- <<EOF
+            bert-ws — this workspace's bert name
+
+              bert-ws show            this workspace: id, name, tree, path, repo
+              bert-ws name "<text>"   rename this workspace (display name only)
+              bert-ws list            every entry in this node's names
+
+            In bert the workspace is the node: id is the node identity and name is a
+            label kept in
+              ${KIT_ETC}/node.json
+            Renaming queues a status event so the hub learns the new name.
+            tree/path/repo have no bert equivalent yet.
+EOF
+    }
+
+    node_json() {
+        printf '%s/node.json' "$KIT_ETC"
+    }
+
+    name_get() {
+        # Prints the stored name, or nothing.
+        [[ -f "$(node_json)" ]] || return 0
+        python3 -c 'import json,sys
+try: n = json.load(open(sys.argv[1])).get("name", "")
+except Exception: n = ""
+print(n if isinstance(n, str) else "")' "$(node_json)"
+    }
+
+    name_set() {
+        # Writes "name" into node.json, keeping every other key. Refuses
+        # to touch a node.json it can't parse.
+        mkdir -p "$KIT_ETC" || die "cannot create $KIT_ETC"
+        python3 - "$(node_json)" "$1" <<'EOF' || die "cannot update $(node_json)"
+import json, os, sys
+path, name = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+except FileNotFoundError:
+    cfg = {}
+except ValueError as e:
+    sys.exit("%s is not valid JSON (%s); fix it first" % (path, e))
+if not isinstance(cfg, dict):
+    sys.exit("%s is not a JSON object; fix it first" % path)
+cfg["name"] = name
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(cfg, f)
+    f.write("\n")
+try:
+    os.chmod(tmp, 0o600)
+except OSError:
+    pass
+os.replace(tmp, path)
+EOF
+    }
+
+    cmd_show() {
+        local identity name
+        identity="$(resolve_identity)"
+        name="$(name_get)"
+        printf 'id:    %s\n' "$identity"
+        printf 'name:  %s\n' "${name:-(unnamed: bert-ws name \"<text>\")}"
+        printf 'tree:  %s\n' "$GAP"
+        printf 'path:  %s\n' "$GAP"
+        printf 'repo:  %s\n' "$GAP"
+    }
+
+    cmd_name() {
+        local name="${1:-}" identity event
+        [[ $# -eq 1 ]] || die 'usage: bert-ws name "<text>"'
+        # Trim surrounding whitespace.
+        name="${name#"${name%%[![:space:]]*}"}"
+        name="${name%"${name##*[![:space:]]}"}"
+        [[ -n "$name" ]] || die "empty name"
+        [[ "$name" != *[[:cntrl:]]* ]] || die "name must be one plain line"
+        (( ${#name} <= NAME_MAX )) || die "name longer than ${NAME_MAX} chars"
+        name_set "$name"
+        identity="$(resolve_identity)"
+        event="$(printf '{"event":"renamed","identity":"%s","name":"%s"}' \
+            "$(json_escape "$identity")" "$(json_escape "$name")")"
+        "${scriptDir}/bert-report" -k status -t "$event" >/dev/null \
+            || die "name saved, but queueing the rename event failed"
+        printf '%s is now named "%s"\n' "$identity" "$name"
+    }
+
+    cmd_list() {
+        # One node, one entry. The hub knows every node, but bees never
+        # read from the pipe, so this lists only what's on this machine.
+        local name
+        name="$(name_get)"
+        printf '%s  %s\n' "$(resolve_identity)" "${name:-(unnamed)}"
+    }
+
+}
+
+main() {
+    local cmd="${1:-show}"
+    [[ $# -gt 0 ]] && shift
+    case "$cmd" in
+        show) cmd_show ;;
+        name) cmd_name "$@" ;;
+        list) cmd_list ;;
+        -h|--help|help) usage ;;
+        *) usage >&2; exit 2 ;;
+    esac
+}
+
+if [[ -z "${sourceMe:-}" ]]; then
+    main "$@"
+    exit
+fi
+command true
