@@ -6,13 +6,18 @@ Bee -> hub only: this daemon POSTs; it never GETs from the pipe.
 Sessions never touch the network; this is the only network-touching
 component on the node.
 
-Stdlib only. Crash loudly on missing config or missing secret; never
-lose a queued report. Idempotent POST (stable per-line id) is what
+Stdlib only. Crash loudly on missing config or missing credential;
+never lose a queued report. Idempotent POST (stable per-line id) is what
 makes crash-and-retry safe.
+
+Credential: the node's derived token, or the hive secret it's derived
+from. A token (KIT_ETC/token or MAILBOX_TOKEN) is valid for one identity
+only, so token mode needs BERT_NODE_IDENTITY set to that identity. When
+both are present the token wins: it's the least power that works.
 
 Layout (dotkit):
   binary: ~/.local/bin/bert-helpers/bin/bert-daemon
-  config: ~/.local/etc/bert-helpers/ (node.json, secret)
+  config: ~/.local/etc/bert-helpers/ (node.json, token or secret)
   state:  ~/.local/share/bert-helpers/ (outbox/, daemon.lock, daemon.log)
 """
 
@@ -61,6 +66,9 @@ CLAIM_SETTLE = 1.0           # seconds to let in-flight appends land after a cla
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
               "AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/131.0.0.0 Safari/537.36")
+
+# The pipe's message-id rule (bert-pipe worker.js MSGID_RE).
+MSGID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
 
 IDENT_RE = re.compile(
     r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?){0,7}$")
@@ -160,16 +168,33 @@ def load_node_name():
     return name if isinstance(name, str) else ""
 
 
-def load_secret():
-    secret = os.environ.get("MAILBOX_SECRET", "")
-    if secret:
-        return secret
-    path = os.path.join(KIT_ETC, "secret")
+def _env_or_file(var, name):
+    value = os.environ.get(var, "")
+    if value:
+        return value
     try:
-        with open(path) as f:
+        with open(os.path.join(KIT_ETC, name)) as f:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def load_token(identity):
+    """The bearer token to post with, or exit. See the module doc."""
+    token = _env_or_file("MAILBOX_TOKEN", "token")
+    if token:
+        if not sanitize(os.environ.get("BERT_NODE_IDENTITY", "")):
+            log.error("token mode needs BERT_NODE_IDENTITY: a derived token is "
+                      "valid for one identity only")
+            sys.exit(1)
+        return token
+    secret = _env_or_file("MAILBOX_SECRET", "secret")
+    if secret:
+        return b64url_hmac(secret, identity)
+    log.error("no credential: set MAILBOX_TOKEN or %s (with BERT_NODE_IDENTITY), "
+              "or MAILBOX_SECRET or %s", os.path.join(KIT_ETC, "token"),
+              os.path.join(KIT_ETC, "secret"))
+    sys.exit(1)
 
 
 def b64url_hmac(secret, identity):
@@ -191,11 +216,7 @@ class Daemon:
     def __init__(self):
         self.identity = resolve_identity()
         self.pipe_url, self.outbox = load_node_config()
-        self.secret = load_secret()
-        if not self.secret:
-            log.error("no hive secret: set MAILBOX_SECRET or %s",
-                      os.path.join(KIT_ETC, "secret"))
-            sys.exit(1)
+        self.token = load_token(self.identity)
         self.version = kit_version()
         self.state_path = os.path.join(KIT_SHARE, "delivery-state.json")
         self.rejected_path = os.path.join(KIT_SHARE, "rejected.jsonl")
@@ -227,11 +248,10 @@ class Daemon:
     # -- http ----------------------------------------------------------
 
     def _post(self, envelope):
-        token = b64url_hmac(self.secret, self.identity)
         req = urllib.request.Request(
             self.pipe_url + "/v1/messages",
             data=json.dumps(envelope).encode(),
-            headers={"Authorization": "Bearer " + token,
+            headers={"Authorization": "Bearer " + self.token,
                      "Content-Type": "application/json",
                      "User-Agent": USER_AGENT},
             method="POST")
@@ -272,7 +292,7 @@ class Daemon:
             log.warning("sign-in failed (net): %s", e)
             return
         if status == 401:
-            log.error("sign-in 401: hive secret wrong, retry in 1h")
+            log.error("sign-in 401: token or secret wrong, retry in 1h")
             self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
             return
         if 200 <= status < 300:
@@ -361,12 +381,20 @@ class Daemon:
                 self._reject(line, "bad user")
                 changed = True
                 continue
+            # An optional "id" is the writer's own message id: a writer
+            # that re-sends after a crash with the same id is delivered
+            # once, because the pipe's POST is idempotent on it.
+            if "id" in obj and not (isinstance(obj["id"], str)
+                                    and MSGID_RE.match(obj["id"])):
+                self._reject(line, "bad id")
+                changed = True
+                continue
             # Local validation needs no pipe; only the POST waits out
             # an auth backoff.
             key = hashlib.sha256(line.encode()).hexdigest()
             entry = self.state.get(key)
             if entry is None:
-                entry = {"id": uuid.uuid4().hex}
+                entry = {"id": obj.get("id") or uuid.uuid4().hex}
                 self.state[key] = entry
                 self._save_state()
             if time.time() < self.auth_failed_until \
@@ -391,7 +419,7 @@ class Daemon:
                 kept.append(line)
                 break  # back off; retry next cycle with same id
             if status == 401:
-                log.error("drain 401: hive secret wrong, retry in 1h")
+                log.error("drain 401: token or secret wrong, retry in 1h")
                 self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
                 kept.append(line)
                 break

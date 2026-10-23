@@ -27,7 +27,10 @@ Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
 - `~/.local/etc/bert-helpers/` — config: `node.json` (from
   `etc/node.json.template` on first install, never overwritten by
   install; `bert-ws name` sets its `name` key),
-  `secret` (the hive secret, 0600, placed by dotkit install).
+  and a credential for `bert-daemon`: either `token` (this node's
+  derived token; needs `BERT_NODE_IDENTITY`) or `secret` (the hive
+  secret, 0600, placed by dotkit install). Prefer `token`: it can post
+  only as this node. If both are present, `token` wins.
 - `~/.local/share/bert-helpers/` — state: `outbox/` (session report
   queues; `*.jsonl.draining` is a queue the daemon has claimed and is
   delivering), `daemon.lock`.
@@ -66,12 +69,18 @@ them; `<tool> -h` gives details.
 
 One JSON object per line: `kind` (`status`, `alert`, `result`,
 `question`, or `note`) and `text`, plus optional `thread` (a
-bert-thread id) and `user`. bert-daemon forwards `thread` and `user`
-in the envelope and rejects lines where they're malformed.
+bert-thread id), `user`, and `id` (the pipe's message-id rule,
+`[A-Za-z0-9._~-]{1,128}`). bert-daemon forwards `thread` and `user`
+in the envelope and rejects lines where they're malformed. With an id,
+the daemon posts under that id, so a writer that re-sends after a crash
+is delivered once. Without one, the daemon assigns a fresh id per line.
 
 ## Environment
 
 - `BERT_NODE_IDENTITY` — full identity override (escape hatch).
+  Required with a derived token, which is valid for one identity.
+- `MAILBOX_TOKEN` / `MAILBOX_SECRET` — the daemon's credential, instead
+  of the `token` / `secret` file.
 - `BERT_NET_HOSTNAME` — declares the network host (set once per
   docker/Coder host, e.g. `stablebeast`).
 - `BERT_NODE_NAME` — per-container node name (e.g. `music-tools`).
@@ -84,3 +93,9 @@ in the envelope and rejects lines where they're malformed.
 `agent.<net-host>.<node>` — e.g. `agent.self.stablebeast`,
 `agent.stablebeast.music-tools`. See the spec for the full resolution
 rules.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
