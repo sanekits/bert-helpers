@@ -1,98 +1,116 @@
 # bert-helpers
 
-Bert hive node kit. Stage 3 of the bbert→bert port: the SessionStart
-provisioning hook (`bert-provision`). Pure context injection — resolves
-the node's identity and tells each session where its outbox is. No
-network I/O, no daemon needed (stage 4 adds the walk-in daemon that
-drains the outbox).
+Bert hive node kit: walk-in sessions report to Bert. A Claude Code
+session started by hand in a git working tree gets the spoke text from
+the SessionStart hook (`bert-provision`). "Send Bert X" becomes
+`bert-report`, which queues a line in this box's outbox. The box's
+delivery agent takes it to bert-pipe and from there to Bert's hub.
 
-Spec: `bert-provision-spec.md` in the Bert docs note
-(Stabledog/notehub.default#20).
+Design: sanekits/bert-architecture `plans/stage3-walkin-revision.md`
+(#11 rev 3). Section numbers below refer to it.
 
-## Layout (dotkit conventions)
+## Layout (dotkit)
 
-Kit root (mirrors `~/.local/bin/bert-helpers/` when adopted by dotkit):
+- `bin/`: the tools (`_symlinks_` puts them on PATH; hooks use absolute paths).
+  - `bert-provision`: the SessionStart hook (bash shim → `lib/bert_provision.py`)
+  - `bert-report`: the session send tool
+  - `bert-ws`: this workspace's id and name
+  - `bert-note`: a note from a plain shell
+  - `bert-daemon`: the delivery agent (resident, or `--once`)
+  - `bert-register-if-needed`: re-asserts the hook registration
+    (`~/.local/bin/claude.d/50-bert-register`)
+- `lib/bert_walkin.py`: shared logic (paths, identity, names store,
+  session state, the outbox writer). Every tool uses it, so they can't
+  disagree.
+- `~/.local/etc/bert-helpers/`: `node.json` (`identity`, `transport`,
+  `pipe_url`, `outbox`) and `token`, the box's enrolled `post` key.
+  The hive secret is **not** accepted (sec. 3.2 step 2).
+- `~/.local/share/bert-helpers/`: `outbox/` (`<session>.jsonl`,
+  `manual.jsonl`; `*.draining` = claimed by the daemon), `sessions/`,
+  `courier.json`, `hook.log`, `daemon.log`, `rejected.jsonl`.
+- `<git dir>/bert-names.json`: workspace ids and names for this tree
+  (sec. 1.2). It's never committed, and every worktree has its own.
 
-- `Dotkit` — marker file containing `bert-helpers`
-- `load-depends` — kit dependencies (`python-setup`)
-- `_symlinks_` — tools exported to PATH by dotkit setup, with the
-  glosses `bert-helpers-help` prints
-- `description` — kit one-liner for `bert-helpers-help`
-- `version` — kit version
-- `bin/bert-provision` — the hook script (bash, portable: Git Bash on
-  Windows, bash on Unix). Installs to
-  `~/.local/bin/bert-helpers/bin/bert-provision`. Follows
-  `bashics/docs/BASH-CODING-STANDARD.prompt.md` (one documented
-  exception: no `set -e` — the hook contract requires exit 0 always).
-- `~/.local/etc/bert-helpers/` — config: `node.json` (from
-  `etc/node.json.template` on first install, never overwritten by
-  install; `bert-ws name` sets its `name` key),
-  and a credential for `bert-daemon`: either `token` (this node's
-  derived token; needs `BERT_NODE_IDENTITY`) or `secret` (the hive
-  secret, 0600, placed by dotkit install). Prefer `token`: it can post
-  only as this node. If both are present, `token` wins.
-- `~/.local/share/bert-helpers/` — state: `outbox/` (session report
-  queues; `*.jsonl.draining` is a queue the daemon has claimed and is
-  delivering), `daemon.lock`.
-- `etc/settings-snippet.{windows,unix}.json` — the SessionStart hook
-  registration, merged (never overwritten) into the AI tool's
-  settings.json by `install.sh`.
-- `install.sh` — standalone idempotent installer (works outside a
-  dotkit realm too, e.g. containers): places the kit, merges the hook
-  registration.
+## Identity
+
+- **Sender**: `agent.ws.<tree-id>[.<sub-id>]`. Ids are three random
+  words, and names are labels you can rename (`bert-ws name`,
+  `/bert-ws-rename`). Outside a git tree there's no identity, and the
+  hook fails loudly (exit 2, one stderr line, `hook.log`).
+- **Node** (the box that signs): `agent.<net>.<node>`, set explicitly
+  in `node.json` `identity` (or `BERT_NODE_IDENTITY`). An envelope's
+  `from` is always the node. The sender travels in `identity`,
+  `session` and `ws` (sec. 3.4).
+- `BERT_IS_DELEGATE=1` (Bert's dispatchers) is the only exclusion.
+  `BERT_NO_REPORT` is not read.
+
+## Delivery: transports and the environment register
+
+Every environment needs something that drains its outbox to the pipe
+(the delivery-agent role). The contract:
+
+- Drain with an enrolled `post` key for the node.
+- Keep the writer's `id`, so retries dedupe at the pipe.
+- Claim before reading (atomic rename), so no line is ever lost.
+- Record `courier.json` `{last_run, last_ok, drained, rejected}`.
+- Get a report to the hub in about 2 minutes.
+- Sign in once per kit version and heartbeat hourly, so the hub's
+  registry can see staleness.
+
+`node.json` `transport` says which kind of agent serves this box.
+`bert-report` uses it to warn `queued; …` when nothing is delivering.
+
+| transport | who drains | key lives | liveness |
+|---|---|---|---|
+| `resident` | `bert-daemon` running here (started by `bert-register-if-needed`) | here | `daemon.lock` held |
+| `scheduled` | a scheduler runs `bert-daemon --once` here every minute | here | `courier.json` `last_ok` < 3 min |
+| `courier` | another box runs `bert-daemon --once --share <this share> --token-file <its key>` | the courier | `courier.json` `last_ok` < 3 min |
+
+| Environment | Node | transport | Delivery agent | Status |
+|---|---|---|---|---|
+| hive WSL distro (Stablebeast) | `agent.stablebeast.hive` | scheduled | `bert-walkin-hive.timer` (sanekits/stablebeast-hive `units/`) | built |
+| Stablebeast Windows (Git Bash) | `agent.stablebeast.host` | courier | `bert-walkin-host.timer` in the hive, share `/mnt/c/Users/lesma/.local/share/bert-helpers` | built; Windows-side install outstanding |
+| Coder workspace | `agent.stablebeast.<workspace>` | resident | `bert-daemon` started by the claude.d runner (#11 sec. 4.4) | not built |
+| Jenny (hive, native) | `agent.stablebeast.jenny` | resident | `jenny-uplink.service` | live (not a walk-in environment: her outbox only) |
 
 ## Install
 
 ```sh
-./install.sh
+./install.sh --identity agent.stablebeast.hive --transport scheduled
 ```
 
-On a fresh machine the hook fires from the *next* session (settings
-merged during a session take effect then).
+It places the kit and runs the dotkit setup. It records
+identity/transport in `node.json`, links the claude.d drop-in, and
+runs `bert-register-if-needed`. That step merges the hook into
+`settings.json`, never overwrites it, and fails on a file that
+doesn't parse. It also writes `/bert-ws-rename` and starts the
+daemon on `resident` nodes. A `courier` install deletes any `secret`
+or `token`, because the courier holds the key. Make the post key
+where it will be used:
 
-## Hand-run tools
+```sh
+bert-pipe/clients/pipe-key.py new <identity> --scope post \
+    --out ~/.local/etc/bert-helpers/token --label "<what>"
+# PR the printed keyring.tsv line to bert-pipe; after landing: pipe-key.py sync
+```
 
-Names and UX match bbert-helpers (`bbert-note` → `bert-note`, and so
-on), so the same muscle memory works on both. `bert-helpers-help` lists
-them; `<tool> -h` gives details.
+## Tools
 
-- `bert-note "text"` / `echo text | bert-note` / `bert-note` (type,
-  Ctrl-D sends), optionally `--thread <id>`: queues a `note` line (a
-  directive from the human at the shell) with the thread and the local
-  user.
-- `bert-ws show | name "<text>" | list`: this node's id and display
-  name. `tree`, `path` and `repo` print as gaps: bert identity is per
-  node, not per workspace tree.
-- `bert-report -k <kind> -t "text"`: queues a session-style report.
+- `bert-report <kind> "<text>" [--thread <id>] [--node <id>] [--ref <url>]...`:
+  the kind is `status|alert|result|question`, and `-k`/`-t` are aliases.
+  It needs `$CLAUDE_CODE_SESSION_ID` and the hook's session state.
+- `bert-note "text"`: a note from the shell, no session.
+- `bert-ws show | name "<text>" | list`.
+- `bert-daemon [--once] [--share DIR] [--token-file FILE]`.
 
 ## Outbox line format
 
-One JSON object per line: `kind` (`status`, `alert`, `result`,
-`question`, or `note`) and `text`, plus optional `thread` (a
-bert-thread id), `user`, and `id` (the pipe's message-id rule,
-`[A-Za-z0-9._~-]{1,128}`). bert-daemon forwards `thread` and `user`
-in the envelope and rejects lines where they're malformed. With an id,
-the daemon posts under that id, so a writer that re-sends after a crash
-is delivered once. Without one, the daemon assigns a fresh id per line.
-
-## Environment
-
-- `BERT_NODE_IDENTITY` — full identity override (escape hatch).
-  Required with a derived token, which is valid for one identity.
-- `MAILBOX_TOKEN` / `MAILBOX_SECRET` — the daemon's credential, instead
-  of the `token` / `secret` file.
-- `BERT_NET_HOSTNAME` — declares the network host (set once per
-  docker/Coder host, e.g. `stablebeast`).
-- `BERT_NODE_NAME` — per-container node name (e.g. `music-tools`).
-- `BERT_IS_DELEGATE=1` — set by Bert's dispatcher; the hook stays quiet.
-- `BERT_NO_REPORT=1` — set by the human; the hook stays quiet. Set
-  persistently in the machine env to opt a whole machine out.
-
-## Identity
-
-`agent.<net-host>.<node>` — e.g. `agent.self.stablebeast`,
-`agent.stablebeast.music-tools`. See the spec for the full resolution
-rules.
+One JSON object per line: `kind` and `text`, plus optional `id` (the
+pipe's message-id rule), `thread`, `user`, `sent`, and the walk-in
+fields `identity` (`agent.ws.*`), `session`, `ws` (an object, at most
+4 KB), `node` (a `t-`/`k-` registry id) and `refs` (at most 10). The
+daemon validates each field, forwards it in the envelope, and moves
+malformed lines to `rejected.jsonl`.
 
 ## Tests
 

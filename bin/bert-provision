@@ -1,201 +1,50 @@
 #!/usr/bin/env bash
-# bert-provision — SessionStart provisioning hook for the Bert hive.
+# bert-provision — SessionStart hook for the Bert hive (walk-in sessions).
 #
-# Pure context injection: resolves this node's identity and injects the
-# reporting instructions into the session. No network I/O, no daemon
-# dependency, finishes in well under 2 s. On ANY failure: print nothing,
-# exit 0. A broken hook degrades to "no provisioning", never to a broken
-# session.
+# A shim: the hook logic is Python (lib/bert_provision.py), run with the
+# python-setup kit's interpreter, which this kit declares in load-depends.
+# Design: sanekits/bert-architecture plans/stage3-walkin-revision.md sec. 3.2.
 #
-# NOTE on set -e: deliberately absent. The hook contract requires exit 0
-# on any failure, which `set -e` would violate. Every fallible step is
-# guarded individually instead.
-#
-# Suppressions (by process identity / human intent — never by directory):
-#   BERT_IS_DELEGATE=1  set by Bert's dispatcher: this session IS a
-#                       dispatched delegate, already visible to Bert.
-#   BERT_NO_REPORT=1    set by the human: leave Bert uninformed about
-#                       this session (per-session; set persistently in the
-#                       machine env to opt a whole machine out).
-#
-# Identity: BERT_NODE_IDENTITY wins outright; otherwise
-# agent.<net-host>.<node> where net-host is BERT_NET_HOSTNAME, else
-# "self" on bare metal, else the literal "container"; node is
-# BERT_NODE_NAME, else the sanitized hostname (distro appended under
-# WSL), else unknown-<random>.
-#
-# Installs (via the bert-helpers kit) to:
-#   ~/.local/bin/bert-helpers/bin/bert-provision
-# and is referenced from the AI tool's settings.json SessionStart hooks.
+# Exit codes (Claude Code SessionStart contract):
+#   0  context injected, or a delegate session (BERT_IS_DELEGATE=1: silent)
+#   2  bert is not available in this session; the reason is on stderr and in
+#      ~/.local/share/bert-helpers/hook.log. The session starts anyway.
 
 set -u
-set -o pipefail
 
 #shellcheck disable=2154
 PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
 [[ -n "${DEBUGSH:-}" ]] && set -x
 
-scriptName="${scriptName:-"$(command readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"}"
-prog="$(basename "$0")"
-
-KIT_BIN="${HOME}/.local/bin/bert-helpers"
-KIT_ETC="${HOME}/.local/etc/bert-helpers"
-KIT_SHARE="${HOME}/.local/share/bert-helpers"
-
-{  # outer scope braces
-
-    sanitize() {
-        # Mailbox-identity shape: lowercase alnum, dashes, dots; no
-        # leading/trailing separators. (IDENT_RE on the pipe.)
-        printf '%s' "$1" \
-            | tr '[:upper:]' '[:lower:]' \
-            | tr -c 'a-z0-9.-' '-' \
-            | sed -e 's/-\{2,\}/-/g' -e 's/\.\{2,\}/./g' \
-                  -e 's/^[-.]\+//' -e 's/[-.]\+$//'
-    }
-
-    json_escape() {
-        # Minimal JSON string escaper (dependency-free).
-        local s="$1"
-        s=${s//\\/\\\\}
-        s=${s//\"/\\\"}
-        s=${s//$'\n'/\\n}
-        s=${s//$'\r'/\\r}
-        s=${s//$'\t'/\\t}
-        printf '%s' "$s"
-    }
-
-    read_session_id() {
-        # Best effort; never fatal. Prints the session id or nothing.
-        local input="sid"
-        if [[ -t 0 ]]; then
-            return 0
-        fi
-        input="$(cat 2>/dev/null || true)"
-        if [[ -z "$input" ]]; then
-            return 0
-        fi
-        if command -v python3 >/dev/null 2>&1; then
-            printf '%s' "$input" | python3 -c \
-                'import json,sys
-try: print(json.load(sys.stdin).get("session_id",""))
-except Exception: print("")' 2>/dev/null
-        elif command -v jq >/dev/null 2>&1; then
-            printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null
-        else
-            printf '%s' "$input" \
-                | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-                | head -1
-        fi
-        return 0
-    }
-
-    resolve_identity() {
-        # Prints the node identity.
-        local net_host node identity
-        if [[ -n "${BERT_NODE_IDENTITY:-}" ]]; then
-            identity="$(sanitize "$BERT_NODE_IDENTITY")"
-            if [[ -n "$identity" ]]; then
-                printf '%s' "$identity"
-                return 0
-            fi
-        fi
-        if [[ -n "${BERT_NET_HOSTNAME:-}" ]]; then
-            net_host="$(sanitize "$BERT_NET_HOSTNAME")"
-        elif [[ -f /.dockerenv ]]; then
-            net_host="container"
-        else
-            net_host="self"
-        fi
-        [[ -z "$net_host" ]] && net_host="container"
-        if [[ -n "${BERT_NODE_NAME:-}" ]]; then
-            node="$(sanitize "$BERT_NODE_NAME")"
-        else
-            node="$(hostname 2>/dev/null || printf 'unknown')"
-            if [[ -n "${WSL_DISTRO_NAME:-}" ]]; then
-                node="${node}-${WSL_DISTRO_NAME}"
-            fi
-            node="$(sanitize "$node")"
-        fi
-        [[ -z "$node" ]] && node="unknown-$RANDOM"
-        printf 'agent.%s.%s' "$net_host" "$node"
-        return 0
-    }
-
-    outbox_dir() {
-        # Prints the outbox dir (node.json override or default).
-        local dir="${KIT_SHARE}/outbox" node_json="${KIT_ETC}/node.json" cfg=""
-        if [[ -f "$node_json" ]] && command -v python3 >/dev/null 2>&1; then
-            cfg="$(python3 -c \
-                'import json,sys
-try: print(json.load(open(sys.argv[1])).get("outbox",""))
-except Exception: print("")' "$node_json" 2>/dev/null)"
-            [[ -n "$cfg" ]] && dir="$cfg"
-        fi
-        case "$dir" in
-            "~"*) dir="${HOME}${dir#\~}" ;;
-        esac
-        printf '%s' "$dir"
-        return 0
-    }
-
-}
-
 main() {
     case "${1:-}" in
         -h|--help)
-            cut -c 17- <<'EOF'
-                bert-provision — SessionStart provisioning hook for the Bert hive.
-                The AI tool runs it at session start; you don't run it by hand.
-                It prints the session's reporting instructions as hook JSON.
-                See bert-ws for this node's identity.
-EOF
-            exit 0
-            ;;
+            cut -c 13- <<'HELP'
+            bert-provision — SessionStart hook for the Bert hive.
+            The AI tool runs it at session start; you don't run it by hand.
+            It tells the session it is a spoke and how to reach Bert (bert-report).
+            See bert-ws for this workspace's identity and name.
+HELP
+            return 0 ;;
     esac
-    [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && exit 0
-    [[ "${BERT_NO_REPORT:-}" == "1" ]] && exit 0
 
-    local identity session_id outbox outbox_file block
-    identity="$(resolve_identity)"
-    session_id="$(read_session_id)"
-    outbox="$(outbox_dir)"
-    mkdir -p "$outbox" 2>/dev/null || true
+    [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && return 0
 
-    if [[ -n "$session_id" ]]; then
-        outbox_file="${outbox}/$(sanitize "$session_id").jsonl"
-    else
-        outbox_file="${outbox}/nosession-$(date +%s)-$$.jsonl"
+    local kit py reason share="${HOME}/.local/share/bert-helpers"
+    kit="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
+    py="${HOME}/.local/bin/python3"
+    if [[ ! -x "$py" ]]; then
+        reason="${py} missing (the python-setup kit owns it)"
+        mkdir -p "$share" 2>/dev/null \
+            && printf '%s - - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" >>"${share}/hook.log"
+        printf 'bert: not available in this session: %s (claude starts anyway)\n' "$reason" >&2
+        return 2
     fi
-
-    block="Bert (Les's persistent personal agent) is reachable from this machine.
-Your node identity is \`${identity}\`.
-
-Report progress by appending to the local outbox
-${outbox_file} — one JSON object per line:
-{\"kind\": \"status|alert|result|question\", \"text\": \"...\"}.
-Write it with a real JSON encoder, never by string concatenation: the
-encoder escapes embedded newlines in \`text\` as \\n, so one object is
-always exactly one physical line no matter how long the report is.
-A background daemon will forward these to Bert; until it is installed
-they queue locally and nothing leaves this machine. Never attempt
-network I/O yourself — no curl, no sockets, no exceptions.
-
-Report when you start non-trivial work, hit a blocker, or finish. Don't
-wait to be asked. A result should carry the actual content, or say where
-you put it.
-
-The outbox is the only way to reach Bert. Bert is not a Claude Code
-session, so nothing here can message him directly. The channel is
-one-way: nothing comes back to this session. Don't wait for or promise
-a reply. Bert may act on a question later through a new task."
-
-    printf '{"additionalContext":"%s"}\n' "$(json_escape "$block")"
-    exit 0
+    exec "$py" -I "${kit}/lib/bert_provision.py" "$@"
 }
 
 if [[ -z "${sourceMe:-}" ]]; then
     main "$@"
-    exit
+    builtin exit
 fi
 command true

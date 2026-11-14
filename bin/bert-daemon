@@ -10,24 +10,35 @@ Stdlib only. Crash loudly on missing config or missing credential;
 never lose a queued report. Idempotent POST (stable per-line id) is what
 makes crash-and-retry safe.
 
-Credential: the node's derived token, or the hive secret it's derived
-from. A token (KIT_ETC/token or MAILBOX_TOKEN) is valid for one identity
-only, so token mode needs BERT_NODE_IDENTITY set to that identity. When
-both are present the token wins: it's the least power that works.
+Credential: a token bound to this node's identity: an enrolled `bpk1_`
+post key, or a legacy derived token. --token-file, else MAILBOX_TOKEN,
+else KIT_ETC/token. The hive secret is not accepted (bert-architecture
+#11 rev 3, sec. 3.2 step 2): nobody mints from it any more. The identity
+must be explicit: node.json `identity` or BERT_NODE_IDENTITY.
+
+Modes:
+  bert-daemon                 resident: drain every 30s until stopped
+  bert-daemon --once          one pass (a delivery timer or a courier):
+                              claim, drain, write courier.json, exit.
+                              Exit 1 if any pipe or auth failure, so
+                              courier.json's last_ok does not move.
+  --share DIR                 state dir to serve instead of
+                              ~/.local/share/bert-helpers (a courier
+                              draining another box's share)
+  --token-file FILE           the post key to sign with
 
 Layout (dotkit):
   binary: ~/.local/bin/bert-helpers/bin/bert-daemon
-  config: ~/.local/etc/bert-helpers/ (node.json, token or secret)
-  state:  ~/.local/share/bert-helpers/ (outbox/, daemon.lock, daemon.log)
+  config: ~/.local/etc/bert-helpers/ (node.json, token)
+  state:  ~/.local/share/bert-helpers/ (outbox/, sessions/, daemon.lock,
+          daemon.log, courier.json)
 """
 
-import base64
+import argparse
 import hashlib
-import hmac
 import json
 import logging
 import os
-import random
 import re
 import signal
 import socket
@@ -48,7 +59,7 @@ except ImportError:  # Windows
 # ---------------------------------------------------------------- config
 
 HOME = os.path.expanduser("~")
-KIT_BIN = os.path.join(HOME, ".local", "bin", "bert-helpers")
+KIT_BIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 KIT_ETC = os.path.join(HOME, ".local", "etc", "bert-helpers")
 KIT_SHARE = os.path.join(HOME, ".local", "share", "bert-helpers")
 
@@ -78,25 +89,30 @@ IDENT_RE = re.compile(
 KINDS = ("status", "alert", "result", "question", "note")
 THREAD_RE = re.compile(r"^t-\d{8}-[a-z0-9-]+$")  # bert-thread's ID_RE
 USER_MAX = 64
+# Walk-in fields (#11 rev 3 sec. 3.4, 11.3): forwarded opaque to the hub.
+WS_IDENT_RE = re.compile(r"^agent\.ws\.[a-z]+-[a-z]+-[a-z]+(\.[a-z]+-[a-z]+-[a-z]+)?$")
+SESSION_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+NODE_RE = re.compile(r"^[tk]-\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*$")
+REF_RE = re.compile(r"^(https://github\.com/\S{1,280}|[\w.-]{1,100}/[\w.-]{1,100}@[0-9a-f]{7,40})$")
+WS_MAX_BYTES = 4096
+SESSION_KEEP_DAYS = 30
+HEARTBEAT_EVERY = 3600       # --once: a heartbeat at most hourly (hub last_seen)
+FORWARD = ("thread", "user", "identity", "session", "ws", "sent", "node", "refs")
 
 stop_event = threading.Event()
+log = logging.getLogger("bert-daemon")
 
 
 def log_setup():
     os.makedirs(KIT_SHARE, exist_ok=True)
-    logger = logging.getLogger("bert-daemon")
-    logger.setLevel(logging.INFO)
+    log.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     fh = logging.FileHandler(os.path.join(KIT_SHARE, "daemon.log"))
     fh.setFormatter(fmt)
-    logger.addHandler(fh)
+    log.addHandler(fh)
     sh = logging.StreamHandler(sys.stderr)
     sh.setFormatter(fmt)
-    logger.addHandler(sh)
-    return logger
-
-
-log = log_setup()
+    log.addHandler(sh)
 
 
 def rotate_log():
@@ -118,88 +134,95 @@ def sanitize(s):
     return s.strip("-.")
 
 
-def resolve_identity():
-    """Mirror of bert-provision's resolution rules."""
-    override = sanitize(os.environ.get("BERT_NODE_IDENTITY", ""))
-    if override:
-        return override
-    net_host = sanitize(os.environ.get("BERT_NET_HOSTNAME", ""))
-    if not net_host:
-        net_host = "container" if os.path.exists("/.dockerenv") else "self"
-    node = sanitize(os.environ.get("BERT_NODE_NAME", ""))
-    if not node:
-        node = socket.gethostname()
-        wsl = os.environ.get("WSL_DISTRO_NAME", "")
-        if wsl:
-            node = "%s-%s" % (node, wsl)
-        node = sanitize(node)
-    if not node:
-        node = "unknown-%d" % random.randrange(32768)
-    identity = "agent.%s.%s" % (net_host, node)
-    if not IDENT_RE.match(identity):
-        identity = "agent.container.unknown-%d" % random.randrange(32768)
-    return identity
+def resolve_identity(cfg):
+    """node.json `identity`, else BERT_NODE_IDENTITY, else
+    agent.<net-host>.<node>. Mirrors lib/bert_walkin.node_identity. No
+    random fallback: an unrecognizable identity is a failure."""
+    ident = cfg.get("identity") or sanitize(os.environ.get("BERT_NODE_IDENTITY", ""))
+    if not ident:
+        net_host = sanitize(os.environ.get("BERT_NET_HOSTNAME", "")) \
+            or ("container" if os.path.exists("/.dockerenv") else "self")
+        node = sanitize(os.environ.get("BERT_NODE_NAME", ""))
+        if not node:
+            host = socket.gethostname()
+            wsl = os.environ.get("WSL_DISTRO_NAME", "")
+            if wsl:
+                host = "%s-%s" % (host, wsl)
+            node = sanitize(host)
+        if not node:
+            log.error("cannot name this node: set node.json identity or BERT_NODE_NAME")
+            sys.exit(1)
+        ident = "agent.%s.%s" % (net_host, node)
+    if not isinstance(ident, str) or not IDENT_RE.match(ident):
+        log.error("node identity %r is not a valid identity", ident)
+        sys.exit(1)
+    return ident
+
+
+def identity_is_explicit(cfg):
+    return bool(cfg.get("identity") or sanitize(os.environ.get("BERT_NODE_IDENTITY", "")))
 
 
 # ------------------------------------------------------------------ io
 
-def load_node_config():
-    cfg = {}
+def load_node_json():
+    """node.json, or {} when absent. Unparseable is a broken install."""
     path = os.path.join(KIT_ETC, "node.json")
     try:
         with open(path) as f:
             cfg = json.load(f)
-    except (OSError, ValueError):
-        pass
+    except FileNotFoundError:
+        return {}
+    except ValueError as e:
+        log.error("%s is not valid JSON: %s", path, e)
+        sys.exit(1)
+    if not isinstance(cfg, dict):
+        log.error("%s is not a JSON object", path)
+        sys.exit(1)
+    return cfg
+
+
+def load_node_config(cfg, share_override):
     pipe_url = cfg.get("pipe_url") or DEFAULT_PIPE_URL
-    outbox = cfg.get("outbox") or os.path.join(KIT_SHARE, "outbox")
+    if share_override:
+        outbox = os.path.join(KIT_SHARE, "outbox")
+    else:
+        outbox = cfg.get("outbox") or os.path.join(KIT_SHARE, "outbox")
     if outbox.startswith("~"):
         outbox = os.path.join(HOME, outbox[1:].lstrip("/"))
     return pipe_url.rstrip("/"), outbox
 
 
-def load_node_name():
-    """The node's display name (set by bert-ws name), or ""."""
-    try:
-        with open(os.path.join(KIT_ETC, "node.json")) as f:
-            name = json.load(f).get("name")
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return name if isinstance(name, str) else ""
-
-
-def _env_or_file(var, name):
-    value = os.environ.get(var, "")
-    if value:
-        return value
-    try:
-        with open(os.path.join(KIT_ETC, name)) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
-
-
-def load_token(identity):
-    """The bearer token to post with, or exit. See the module doc."""
-    token = _env_or_file("MAILBOX_TOKEN", "token")
-    if token:
-        if not sanitize(os.environ.get("BERT_NODE_IDENTITY", "")):
-            log.error("token mode needs BERT_NODE_IDENTITY: a derived token is "
-                      "valid for one identity only")
+def load_token(cfg, token_file):
+    """The bearer to post with, or exit. See the module doc."""
+    if token_file:
+        try:
+            with open(token_file) as f:
+                token = f.read().strip()
+        except OSError as e:
+            log.error("--token-file %s: %s", token_file, e)
             sys.exit(1)
-        return token
-    secret = _env_or_file("MAILBOX_SECRET", "secret")
-    if secret:
-        return b64url_hmac(secret, identity)
-    log.error("no credential: set MAILBOX_TOKEN or %s (with BERT_NODE_IDENTITY), "
-              "or MAILBOX_SECRET or %s", os.path.join(KIT_ETC, "token"),
-              os.path.join(KIT_ETC, "secret"))
-    sys.exit(1)
-
-
-def b64url_hmac(secret, identity):
-    sig = hmac.new(secret.encode(), identity.encode(), hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
+    else:
+        token = os.environ.get("MAILBOX_TOKEN", "")
+        if not token:
+            try:
+                with open(os.path.join(KIT_ETC, "token")) as f:
+                    token = f.read().strip()
+            except OSError:
+                token = ""
+    if not token:
+        hint = ""
+        if os.environ.get("MAILBOX_SECRET") \
+                or os.path.exists(os.path.join(KIT_ETC, "secret")):
+            hint = " (the hive secret is no longer accepted; delete it)"
+        log.error("no credential: --token-file, MAILBOX_TOKEN or %s%s",
+                  os.path.join(KIT_ETC, "token"), hint)
+        sys.exit(1)
+    if not identity_is_explicit(cfg):
+        log.error("a token is valid for one identity only: set node.json "
+                  "identity or BERT_NODE_IDENTITY")
+        sys.exit(1)
+    return token
 
 
 def kit_version():
@@ -213,10 +236,16 @@ def kit_version():
 # --------------------------------------------------------------- daemon
 
 class Daemon:
-    def __init__(self):
-        self.identity = resolve_identity()
-        self.pipe_url, self.outbox = load_node_config()
-        self.token = load_token(self.identity)
+    def __init__(self, share_override=False, token_file=None, once=False):
+        cfg = load_node_json()
+        self.identity = resolve_identity(cfg)
+        self.pipe_url, self.outbox = load_node_config(cfg, share_override)
+        self.token = load_token(cfg, token_file)
+        self.once = once
+        self.run_failed = False
+        self.drained = 0
+        self.rejected = 0
+        self.courier_path = os.path.join(KIT_SHARE, "courier.json")
         self.version = kit_version()
         self.state_path = os.path.join(KIT_SHARE, "delivery-state.json")
         self.rejected_path = os.path.join(KIT_SHARE, "rejected.jsonl")
@@ -271,36 +300,45 @@ class Daemon:
 
     # -- protocol ------------------------------------------------------
 
-    def sign_in(self):
-        if self.signed_in or time.time() < self.auth_failed_until:
-            return
+    def _event(self, event):
+        """POST one status event about this node. True on 2xx."""
         envelope = {
             "id": uuid.uuid4().hex,
             "from": self.identity,
             "to": HUB_MAILBOX,
             "kind": "status",
-            "text": json.dumps({"event": "signed-in",
+            "text": json.dumps({"event": event,
                                 "identity": self.identity,
-                                "name": load_node_name(),
                                 "platform": sys.platform,
-                                "daemon_version": self.version}),
+                                "daemon_version": self.version,
+                                "mode": "once" if self.once else "resident"}),
             "ts": datetime.now(timezone.utc).isoformat(),
         }
         try:
             status, _ = self._post(envelope)
         except IOError as e:
-            log.warning("sign-in failed (net): %s", e)
-            return
-        if status == 401:
-            log.error("sign-in 401: token or secret wrong, retry in 1h")
+            log.warning("%s failed (net): %s", event, e)
+            self.run_failed = True
+            return False
+        if status in (401, 403):
+            log.error("%s %s: key rejected (not enrolled, revoked, or wrong "
+                      "identity for it)", event, status)
             self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
-            return
+            self.run_failed = True
+            return False
         if 200 <= status < 300:
-            self.signed_in = True
             self.failures = 0
-            log.info("signed in as %s", self.identity)
-        else:
-            log.warning("sign-in status %s", status)
+            log.info("%s as %s", event, self.identity)
+            return True
+        log.warning("%s status %s", event, status)
+        self.run_failed = True
+        return False
+
+    def sign_in(self):
+        if self.signed_in or time.time() < self.auth_failed_until:
+            return
+        if self._event("signed-in"):
+            self.signed_in = True
 
     def drain(self):
         # No early return on auth/net backoff: local validation (reject
@@ -381,6 +419,11 @@ class Daemon:
                 self._reject(line, "bad user")
                 changed = True
                 continue
+            bad = self._bad_walkin_field(obj)
+            if bad:
+                self._reject(line, bad)
+                changed = True
+                continue
             # An optional "id" is the writer's own message id: a writer
             # that re-sends after a crash with the same id is delivered
             # once, because the pipe's POST is idempotent on it.
@@ -409,22 +452,31 @@ class Daemon:
                 "text": obj["text"],
                 "ts": datetime.now(timezone.utc).isoformat(),
             }
-            for field in ("thread", "user"):
+            for field in FORWARD:
                 if field in obj:
                     envelope[field] = obj[field]
             try:
                 status, _ = self._post(envelope)
             except IOError as e:
                 self._note_failure()
+                self.run_failed = True
                 kept.append(line)
                 break  # back off; retry next cycle with same id
-            if status == 401:
-                log.error("drain 401: token or secret wrong, retry in 1h")
+            if status in (401, 403):
+                log.error("drain %s: key rejected, retry in 1h", status)
                 self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
+                self.run_failed = True
+                kept.append(line)
+                break
+            if status >= 500:
+                log.warning("drain: pipe status %s, keeping the line", status)
+                self._note_failure()
+                self.run_failed = True
                 kept.append(line)
                 break
             if 200 <= status < 300:
                 self.failures = 0
+                self.drained += 1
                 self.state.pop(key, None)
                 changed = True
                 log.info("delivered %s kind=%s", entry["id"][:8], obj["kind"])
@@ -445,7 +497,35 @@ class Daemon:
             except OSError as e:
                 log.error("outbox rewrite failed: %s", e)
 
+    @staticmethod
+    def _bad_walkin_field(obj):
+        """The reason a walk-in field is malformed, or None."""
+        if "identity" in obj and not (isinstance(obj["identity"], str)
+                                      and WS_IDENT_RE.match(obj["identity"])
+                                      and IDENT_RE.match(obj["identity"])):
+            return "bad identity"
+        if "session" in obj and not (isinstance(obj["session"], str)
+                                     and SESSION_RE.match(obj["session"])):
+            return "bad session"
+        if "ws" in obj and not (isinstance(obj["ws"], dict)
+                                and len(json.dumps(obj["ws"])) <= WS_MAX_BYTES):
+            return "bad ws"
+        if "sent" in obj and not (isinstance(obj["sent"], str)
+                                  and 0 < len(obj["sent"]) <= 40):
+            return "bad sent"
+        if "node" in obj and not (isinstance(obj["node"], str)
+                                  and len(obj["node"]) <= 128
+                                  and NODE_RE.match(obj["node"])):
+            return "bad node"
+        if "refs" in obj and not (isinstance(obj["refs"], list)
+                                  and 0 < len(obj["refs"]) <= 10
+                                  and all(isinstance(r, str) and REF_RE.match(r)
+                                          for r in obj["refs"])):
+            return "bad refs"
+        return None
+
     def _reject(self, line, reason):
+        self.rejected += 1
         try:
             with open(self.rejected_path, "a") as f:
                 f.write(json.dumps({"reason": reason, "line": line}) + "\n")
@@ -455,15 +535,80 @@ class Daemon:
 
     # -- main loop -----------------------------------------------------
 
+    def prune_sessions(self):
+        """Session state files older than 30 days (sec. 3.1)."""
+        d = os.path.join(KIT_SHARE, "sessions")
+        cutoff = time.time() - SESSION_KEEP_DAYS * 86400
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if n.endswith(".json") and os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+            except OSError:
+                pass
+
     def run(self):
         log.info("bert-daemon %s starting as %s", self.version, self.identity)
         while not stop_event.is_set():
             rotate_log()
             self.sign_in()
             self.drain()
+            self.prune_sessions()
             stop_event.wait(DRAIN_INTERVAL)
         self._save_state()
         log.info("bert-daemon stopping")
+
+    def _load_courier(self):
+        try:
+            with open(self.courier_path) as f:
+                cj = json.load(f)
+            return cj if isinstance(cj, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def run_once(self):
+        """One delivery pass (#11 sec. 4.5): sign in once per kit
+        version, heartbeat at most hourly, drain, record courier.json.
+        Returns the exit code: 1 if anything failed against the pipe."""
+        rotate_log()
+        cj = self._load_courier()
+        now = time.time()
+        if cj.get("signed_in_version") != self.version:
+            if self._event("signed-in"):
+                cj["signed_in_version"] = self.version
+                cj["last_heartbeat"] = now
+        elif now - float(cj.get("last_heartbeat") or 0) >= HEARTBEAT_EVERY:
+            if self._event("heartbeat"):
+                cj["last_heartbeat"] = now
+        if not self.run_failed:
+            self.drain()
+        self.prune_sessions()
+        self._save_state()
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cj.update({"identity": self.identity, "version": self.version,
+                   "last_run": stamp, "drained": self.drained,
+                   "rejected": self.rejected})
+        if not self.run_failed:
+            cj["last_ok"] = stamp
+        else:
+            cj.setdefault("last_ok", None)
+        tmp = self.courier_path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(cj, f, indent=1, sort_keys=True)
+                f.write("\n")
+            os.replace(tmp, self.courier_path)
+        except OSError as e:
+            log.error("courier.json write failed: %s", e)
+            return 1
+        if self.drained or self.rejected or self.run_failed:
+            log.info("once: drained=%d rejected=%d %s", self.drained,
+                     self.rejected, "FAILED" if self.run_failed else "ok")
+        return 1 if self.run_failed else 0
 
 
 def acquire_lock():
@@ -485,9 +630,22 @@ def acquire_lock():
 
 
 def main():
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+    global KIT_SHARE
+    ap = argparse.ArgumentParser(prog="bert-daemon", add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--share")
+    ap.add_argument("--token-file")
+    a = ap.parse_args()
+    if a.help:
         print(__doc__.strip())
-        return
+        return 0
+    if a.share:
+        if not os.path.isdir(a.share):
+            print("bert-daemon: --share %s is not a directory" % a.share, file=sys.stderr)
+            return 1
+        KIT_SHARE = os.path.abspath(a.share)
+    log_setup()
     lockf = acquire_lock()  # noqa: F841 -- held for process lifetime
 
     def _stop(signum, frame):
@@ -495,8 +653,12 @@ def main():
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    Daemon().run()
+    d = Daemon(share_override=bool(a.share), token_file=a.token_file, once=a.once)
+    if a.once:
+        return d.run_once()
+    d.run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

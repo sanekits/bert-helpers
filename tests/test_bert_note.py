@@ -36,6 +36,10 @@ class NoteMatrix(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.env = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
+        etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
+        os.makedirs(etc)
+        with open(os.path.join(etc, "node.json"), "w") as f:
+            json.dump({}, f)
 
     def note(self, *args, stdin=""):
         return subprocess.run([sys.executable, NOTE] + list(args),
@@ -108,7 +112,6 @@ class NoteMatrix(unittest.TestCase):
 
     def test_node_json_outbox_override(self):
         etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
-        os.makedirs(etc)
         alt = os.path.join(self.home, "alt-outbox")
         with open(os.path.join(etc, "node.json"), "w") as f:
             json.dump({"outbox": alt}, f)
@@ -161,7 +164,7 @@ class DaemonForwardsNotes(unittest.TestCase):
         cls.home = tempfile.mkdtemp()
         # The daemon computes its paths from ~ at import time.
         os.environ.update(HOME=cls.home, USERPROFILE=cls.home,
-                          MAILBOX_SECRET="test-secret-not-real",
+                          MAILBOX_TOKEN="test-token-not-real",
                           BERT_NODE_IDENTITY="agent.self.notetest")
         sys.dont_write_bytecode = True
         loader = importlib.machinery.SourceFileLoader(
@@ -217,6 +220,14 @@ class DaemonForwardsNotes(unittest.TestCase):
         d = self.drain({"kind": "note", "text": "x", "thread": "nope"})
         self.assertEqual(FakePipe.posts, [])
         self.assertIn("bad thread", self.rejected(d))
+
+    def test_missing_node_json_is_loud(self):
+        os.remove(os.path.join(self.mod.KIT_ETC, "node.json")) \
+            if os.path.exists(os.path.join(self.mod.KIT_ETC, "node.json")) else None
+        r = subprocess.run([sys.executable, NOTE, "x"], capture_output=True, text=True,
+                           env=dict(os.environ, HOME=tempfile.mkdtemp()))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("node.json missing", r.stderr)
 
     def test_unknown_kind_still_rejected(self):
         d = self.drain({"kind": "directive", "text": "x"})

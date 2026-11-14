@@ -1,125 +1,86 @@
 #!/usr/bin/env bash
-# install.sh — install the bert-helpers kit (stage 3: provisioning hook).
-# Idempotent: safe to re-run. Merges the SessionStart hook into the AI
-# tool's settings.json (merge, never overwrite); with python3 available
-# the merge is automatic, otherwise it prints what to add by hand.
+# install.sh — install the bert-helpers kit on this box. Idempotent.
+#
+#   install.sh [--identity agent.<net>.<node>] [--transport resident|scheduled|courier]
+#
+# Places the kit (bin/, lib/, dotkit metadata) in ~/.local/bin/bert-helpers,
+# runs the dotkit setup (PATH links), links the claude.d drop-in, records
+# --identity/--transport in node.json (other keys kept), and runs
+# bert-register-if-needed (hook merge, /bert-ws-rename, daemon if resident).
+#
+# Transports (who delivers this box's outbox to the pipe; #11 rev 3):
+#   resident   bert-daemon runs here (started by bert-register-if-needed)
+#   scheduled  a scheduler runs `bert-daemon --once` here every minute,
+#              with this box's post key (the hive distro's systemd timer)
+#   courier    another box drains this share with ITS key (Stablebeast
+#              Windows); no credential may live here, so a leftover hive
+#              `secret` is deleted.
+# resident and scheduled need this box's post key in ~/.local/etc/bert-helpers/token
+# (bert-pipe clients/pipe-key.py new <identity> --scope post --out <that file>).
 set -u
+
+#shellcheck disable=2154
+PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
+[[ -n "${DEBUGSH:-}" ]] && set -x
+
+die() { printf 'ERROR(bert-helpers install): %s\n' "$*" >&2; exit 1; }
 
 KIT_SRC="$(cd "$(dirname "$0")" && pwd)"
 KIT_BIN="${HOME}/.local/bin/bert-helpers"
 KIT_ETC="${HOME}/.local/etc/bert-helpers"
 KIT_SHARE="${HOME}/.local/share/bert-helpers"
+PY="${HOME}/.local/bin/python3"
 
-mkdir -p "${KIT_BIN}/bin" "${KIT_ETC}" "${KIT_SHARE}/outbox"
-for tool in bert-provision bert-daemon bert-report bert-note bert-ws bert-helpers-help; do
-    cp "${KIT_SRC}/bin/${tool}" "${KIT_BIN}/bin/${tool}"
-    chmod +x "${KIT_BIN}/bin/${tool}"
-done
-[ -f "${KIT_ETC}/node.json" ] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_ETC}/node.json"
-chmod 600 "${KIT_ETC}/node.json" 2>/dev/null || true
+main() {
+    local identity transport tool f
+    identity="" transport=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --identity) identity="${2:-}"; shift 2 ;;
+            --transport) transport="${2:-}"; shift 2 ;;
+            -h|--help) sed -n '2,19p' "$0" | cut -c 3-; return 0 ;;
+            *) die "unknown argument: $1 (see --help)" ;;
+        esac
+    done
+    case "$transport" in ""|resident|scheduled|courier) ;; *) die "bad --transport $transport" ;; esac
+    [[ -x "$PY" ]] || die "$PY missing: install the python-setup kit first (load-depends)"
 
-# Register as a dotkit: copy kit metadata and run the standard setup so
-# _symlinks_ becomes ~/.local/bin/<tool> links (this is what puts
-# bert-report etc. on PATH; the hook and daemon use absolute paths).
-for f in Dotkit _symlinks_ version load-depends description setup.sh; do
-    [ -f "${KIT_SRC}/${f}" ] && cp "${KIT_SRC}/${f}" "${KIT_BIN}/${f}"
-done
-chmod +x "${KIT_BIN}/setup.sh"
-bash "${KIT_BIN}/setup.sh"
+    mkdir -p "${KIT_BIN}/bin" "${KIT_BIN}/lib" "${KIT_ETC}" "${KIT_SHARE}/outbox" || die "mkdir failed"
+    for tool in bert-provision bert-daemon bert-report bert-note bert-ws bert-helpers-help \
+                bert-register-if-needed; do
+        cp "${KIT_SRC}/bin/${tool}" "${KIT_BIN}/bin/${tool}" || die "copy ${tool} failed"
+        chmod +x "${KIT_BIN}/bin/${tool}"
+    done
+    rm -rf "${KIT_BIN}/lib/__pycache__"
+    rm -f "${KIT_BIN}/lib"/*.py
+    cp "${KIT_SRC}"/lib/*.py "${KIT_BIN}/lib/" || die "copy lib failed"
+    for f in Dotkit _symlinks_ version load-depends description setup.sh; do
+        cp "${KIT_SRC}/${f}" "${KIT_BIN}/${f}" || die "copy ${f} failed"
+    done
+    chmod +x "${KIT_BIN}/setup.sh"
+    bash "${KIT_BIN}/setup.sh" || die "dotkit setup failed"
 
-# settings.json location: native Windows vs Unix
-if [ -n "${USERPROFILE:-}" ] && [ -d "${USERPROFILE}" ]; then
-    SETTINGS="${USERPROFILE}/.claude/settings.json"
-    SNIPPET="${KIT_SRC}/etc/settings-snippet.windows.json"
-else
-    SETTINGS="${HOME}/.claude/settings.json"
-    SNIPPET="${KIT_SRC}/etc/settings-snippet.unix.json"
-fi
-mkdir -p "$(dirname "$SETTINGS")"
+    [[ -f "${KIT_ETC}/node.json" ]] || cp "${KIT_SRC}/etc/node.json.template" "${KIT_ETC}/node.json"
+    "$PY" -I "${KIT_BIN}/lib/bert_register.py" --set-node "$identity" "$transport" \
+        || die "node.json update failed"
 
-if command -v python3 >/dev/null 2>&1; then
-    python3 - "$SETTINGS" "$SNIPPET" <<'EOF'
-import json, sys
-settings_path, snippet_path = sys.argv[1], sys.argv[2]
-try:
-    with open(settings_path) as f:
-        settings = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError):
-    settings = {}
-with open(snippet_path) as f:
-    snippet = json.load(f)
-hook_cmd = snippet["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-hooks = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
-for entry in hooks:
-    for h in entry.get("hooks", []):
-        if h.get("command") == hook_cmd:
-            print("hook already registered; nothing to do")
-            sys.exit(0)
-        if "bert-provision" in h.get("command", ""):
-            h["command"] = hook_cmd  # moved checkout: repoint
-            print("repointed moved bert-provision entry")
-            break
-    else:
-        continue
-    break
-else:
-    hooks.append(snippet["hooks"]["SessionStart"][0])
-    print("registered SessionStart hook")
-with open(settings_path, "w") as f:
-    json.dump(settings, f, indent=2)
-    f.write("\n")
-EOF
-else
-    echo "python3 not found; merge this into ${SETTINGS} by hand:"
-    cat "$SNIPPET"
-fi
-
-echo "installed: bin -> ${KIT_BIN}, etc -> ${KIT_ETC}, share -> ${KIT_SHARE}"
-
-if [[ "${1:-}" == "--daemon" ]]; then
-    # Residency for bert-daemon (stage 4). Idempotent-ish: re-running
-    # re-installs cleanly.
-    PY="${HOME}/.local/bin/python3"
-    if [[ ! -x "$PY" ]]; then
-        echo "ERROR: ${PY} not executable — dotkit python-setup missing?" >&2
-        exit 1
+    if [[ "$transport" == courier ]]; then
+        for f in secret token; do
+            if [[ -e "${KIT_ETC}/${f}" ]]; then
+                rm -f "${KIT_ETC}/${f}" && echo "deleted ${KIT_ETC}/${f}: a courier node holds no credential"
+            fi
+        done
     fi
-    DAEMON="${KIT_BIN}/bin/bert-daemon"
-    if [[ -n "${USERPROFILE:-}" ]] && [[ -d "${USERPROFILE}" ]]; then
-        PYW="$(dirname "$PY")/pythonw.exe"
-        [[ -x "$PYW" ]] || PYW="$PY"
-        echo "Windows: create the logon task with:"
-        echo "  schtasks /create /tn bert-daemon /tr \"\\\"${PYW}\\\" \\\"${DAEMON}\\\"\" /sc onlogon /f"
-    elif command -v systemctl >/dev/null 2>&1 \
-            && systemctl --user list-units >/dev/null 2>&1; then
-        mkdir -p "${HOME}/.config/systemd/user"
-        cat > "${HOME}/.config/systemd/user/bert-daemon.service" <<EOF
-[Unit]
-Description=Bert hive walk-in daemon
-After=network-online.target
 
-[Service]
-ExecStart=${PY} ${DAEMON}
-Restart=always
-RestartSec=10
+    mkdir -p "${HOME}/.local/bin/claude.d" || die "mkdir claude.d failed"
+    ln -sfn "${KIT_BIN}/bin/bert-register-if-needed" "${HOME}/.local/bin/claude.d/50-bert-register"
+    "${KIT_BIN}/bin/bert-register-if-needed" -v || die "bert-register-if-needed failed (above)"
 
-[Install]
-WantedBy=default.target
-EOF
-        systemctl --user daemon-reload
-        systemctl --user enable --now bert-daemon.service
-        echo "systemd user unit installed and started"
-    else
-        # cron @reboot (+ start now; cron alone waits for a reboot)
-        { crontab -l 2>/dev/null | grep -v "bert-helpers/bin/bert-daemon" || true
-          echo "@reboot ${PY} ${DAEMON}"
-        } | crontab -
-        echo "cron @reboot entry installed"
-        if ! pgrep -f "bert-helpers/bin/bert-daemon" >/dev/null 2>&1; then
-            nohup "${PY}" "${DAEMON}" >/dev/null 2>&1 &
-            echo "daemon started (pid $!)"
-        else
-            echo "daemon already running"
-        fi
-    fi
+    echo "installed: bin -> ${KIT_BIN}, etc -> ${KIT_ETC}, share -> ${KIT_SHARE}"
+}
+
+if [[ -z "${sourceMe:-}" ]]; then
+    main "$@"
+    builtin exit
 fi
+command true

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# bert-register-if-needed — re-assert the bert-helpers hook registration.
+# Linked as ~/.local/bin/claude.d/50-bert-register (the dotclaude claude.d
+# runner calls it every session) and called by install.sh. Body:
+# lib/bert_register.py. #11 rev 3 sec. 4.3. Exit 2 on any failure.
+
+set -u
+
+#shellcheck disable=2154
+PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
+[[ -n "${DEBUGSH:-}" ]] && set -x
+
+main() {
+    local kit py
+    kit="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
+    py="${HOME}/.local/bin/python3"
+    if [[ ! -x "$py" ]]; then
+        printf '!!! bert: not working in this session (claude starts anyway) !!!\n' >&2
+        printf 'bert-register-if-needed: %s missing; install the python-setup kit\n' "$py" >&2
+        return 2
+    fi
+    exec "$py" -I "${kit}/lib/bert_register.py" "$@"
+}
+
+if [[ -z "${sourceMe:-}" ]]; then
+    main "$@"
+    builtin exit
+fi
+command true
