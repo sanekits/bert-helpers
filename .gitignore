@@ -1,0 +1,9 @@
+# Runtime artifacts — regenerated, never source.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editor / OS litter
+.DS_Store
+*~
+*.swp
