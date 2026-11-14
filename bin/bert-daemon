@@ -14,7 +14,7 @@ Credential: a token bound to this node's identity: an enrolled `bpk1_`
 post key, or a legacy derived token. --token-file, else MAILBOX_TOKEN,
 else KIT_ETC/token. The hive secret is not accepted (bert-architecture
 #11 rev 3, sec. 3.2 step 2): nobody mints from it any more. The identity
-must be explicit: node.json `identity` or BERT_NODE_IDENTITY.
+must be explicit: BERT_NODE_IDENTITY (wins) or node.json `identity`.
 
 Modes:
   bert-daemon                 resident: drain every 30s until stopped
@@ -135,10 +135,11 @@ def sanitize(s):
 
 
 def resolve_identity(cfg):
-    """node.json `identity`, else BERT_NODE_IDENTITY, else
-    agent.<net-host>.<node>. Mirrors lib/bert_walkin.node_identity. No
-    random fallback: an unrecognizable identity is a failure."""
-    ident = cfg.get("identity") or sanitize(os.environ.get("BERT_NODE_IDENTITY", ""))
+    """BERT_NODE_IDENTITY (an override: a courier names the node it
+    serves), else node.json `identity`, else agent.<net-host>.<node>.
+    Mirrors lib/bert_walkin.node_identity. No random fallback: an
+    unrecognizable identity is a failure."""
+    ident = sanitize(os.environ.get("BERT_NODE_IDENTITY", "")) or cfg.get("identity")
     if not ident:
         net_host = sanitize(os.environ.get("BERT_NET_HOSTNAME", "")) \
             or ("container" if os.path.exists("/.dockerenv") else "self")

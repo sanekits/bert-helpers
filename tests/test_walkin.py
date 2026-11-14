@@ -386,7 +386,8 @@ class Walkin(unittest.TestCase):
         tok = os.path.join(self.tmp, "courier.token")
         with open(tok, "w") as f:
             f.write("bpk1_courier\n")
-        self.node_json({})  # the courier's own node.json: no identity
+        # The courier runs in the hive: its HOME's node.json names the hive.
+        # BERT_NODE_IDENTITY must win, or it would sign as the wrong node.
         rc, err = self.daemon_once("--share", other, "--token-file", tok,
                                    env={"BERT_NODE_IDENTITY": "agent.stablebeast.host"})
         self.assertEqual(rc, 0, err)

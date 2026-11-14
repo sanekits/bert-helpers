@@ -159,11 +159,11 @@ def _sanitize(s):
 
 
 def node_identity(cfg, env=None):
-    """The box's identity (sec. 1.3). node.json `identity`, else
-    BERT_NODE_IDENTITY, else agent.<net-host>.<node>. No random parts:
-    an identity nobody can recognize is a failure, not a value."""
+    """The box's identity (sec. 1.3). BERT_NODE_IDENTITY (override),
+    else node.json `identity`, else agent.<net-host>.<node>. No random
+    parts: an identity nobody can recognize is a failure, not a value."""
     env = os.environ if env is None else env
-    ident = cfg.get("identity") or _sanitize(env.get("BERT_NODE_IDENTITY", ""))
+    ident = _sanitize(env.get("BERT_NODE_IDENTITY", "")) or cfg.get("identity")
     if not ident:
         net = _sanitize(env.get("BERT_NET_HOSTNAME", "")) \
             or ("container" if os.path.exists("/.dockerenv") else "self")
