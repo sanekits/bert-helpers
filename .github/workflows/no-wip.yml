@@ -1,0 +1,46 @@
+name: no-wip
+
+# Soft WIP signal (GitHub Free plan: visible, non-binding — nothing can
+# require this check until the org moves to GitHub Team; see the design
+# note in sanekits/bert-architecture, hive-inventory.md).
+#
+# Sets a commit status with context "wip" on the PR head commit:
+#   pending  — the title still flags work in progress
+#   success  — the title is clear
+# Re-evaluated on title edits (the `edited` trigger) so cleaning the
+# title flips the status green without a new push.
+# Title rule: "wip" as a standalone token (not inside a word and not
+# the back half of a hyphenated compound — the workflow's own name,
+# "no-wip", must not flag itself), or the phrase "work in progress",
+# or the construction emoji.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  statuses: write
+
+jobs:
+  wip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set wip status from PR title
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TITLE: ${{ github.event.pull_request.title }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          if echo "$TITLE" | grep -qiE '(^|[^a-zA-Z-])wip([^a-zA-Z]|$)|work in progress' || echo "$TITLE" | grep -q '🚧'; then
+            STATE=pending
+            DESC="Title flags work in progress — not ready to merge"
+          else
+            STATE=success
+            DESC="Title is clear of WIP markers"
+          fi
+          echo "title: $TITLE -> $STATE"
+          gh api -X POST "repos/$REPO/statuses/$SHA" \
+            -f state="$STATE" \
+            -f context="wip" \
+            -f description="$DESC"
