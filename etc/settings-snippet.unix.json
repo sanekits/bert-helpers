@@ -1,1 +1,0 @@
-{"hooks": {"SessionStart": [{"hooks": [{"command": "$HOME/.local/bin/bert-helpers/bin/bert-provision", "type": "command"}], "matcher": "startup|resume|clear|compact"}]}}

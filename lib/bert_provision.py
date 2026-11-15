@@ -1,0 +1,116 @@
+"""SessionStart hook body (sec. 3.2). Run by bin/bert-provision.
+
+stdin: the hook JSON (session_id, source, cwd). stdout: hook JSON only.
+Failure: one hook.log line, one stderr line, exit 2, no state written.
+"""
+
+import json
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import bert_walkin as bw  # noqa: E402
+
+
+def awareness(st, name, created, coder_ws):
+    tx = bw.tool_path("bert-report")
+    ws_tool = bw.tool_path("bert-ws")
+    wid = st["ws"].get("sub") or st["ws"]["tree"]
+    parts = [
+        "You are a spoke in Les's hive: many AI sessions on many machines, with "
+        "Bert (Les's personal agent, in the cloud) as the hub. You send Bert "
+        "high-level activity so your work doesn't get lost among all those "
+        "sessions, and so Bert can connect it to related work elsewhere. Your "
+        "message identity is `%s`.\nWorkspace: \"%s\" (%s)." % (st["identity"], name, wid),
+    ]
+    if created:
+        p = ("This workspace was just named `%s`. Tell the user once, in your first "
+             "reply, and offer a better name: they can type `/bert-ws-rename <new "
+             "name>`. If they simply say what to call it, run `%s name \"<text>\"` "
+             "yourself." % (wid, ws_tool))
+        if coder_ws:
+            p += " This is Coder workspace `%s`; they may want a name that matches." % coder_ws
+        parts.append(p)
+    parts.append(
+        "Report to Bert by this full path:\n"
+        "  %s status \"<update>\"\n"
+        "  %s alert \"<blocker>\"  # when stuck\n"
+        "  %s result \"<findings>\"  # when done\n"
+        "  %s question \"<for Les>\"  # keep working" % (tx, tx, tx, tx))
+    parts.append(
+        "Report unprompted when you start non-trivial work, get stuck, or finish, "
+        "and periodically on long tasks. A result carries the content itself "
+        "(long is fine) or says where it is.")
+    parts.append(
+        "If you were given a `Node:` id for this work, add `--node <id>`. Add "
+        "`--ref <url>` for PRs or commits you made.")
+    parts.append(
+        "When Les says \"send Bert X\" or \"tell Bert X\", use bert-report. It is "
+        "your only way to reach Bert: never GitHub, email or any other channel. "
+        "Bert isn't a Claude Code session, so SendMessage can't reach him. It's "
+        "one-way: reports go to Bert's hub (agent.bert.hub) and nothing comes "
+        "back, so don't wait for or promise a reply. Bert may act on a question "
+        "later, in a new task.")
+    return "\n\n".join(parts)
+
+
+def run(hook):
+    sid = hook.get("session_id")
+    source = hook.get("source", "")
+    cwd = hook.get("cwd") or os.getcwd()
+    cfg = bw.load_node()
+    node = bw.node_identity(cfg)
+    bw.check_delivery_configured(cfg)
+    st = bw.read_session(sid)
+    created = False
+    if st is None:
+        ws = bw.resolve_workspace(cwd, create=True)
+        created = ws["created"]
+        st = bw.write_session(sid, ws, node)
+    name, _ = bw.workspace_names(st)
+    wid = st["ws"].get("sub") or st["ws"]["tree"]
+    out = {"hookSpecificOutput": {
+        "hookEventName": "SessionStart",
+        "additionalContext": awareness(st, name, created,
+                                       os.environ.get("CODER_WORKSPACE_NAME", ""))}}
+    if source in ("startup", "resume"):
+        if created:
+            msg = 'bert: new workspace "%s"' % wid
+        else:
+            msg = 'bert: workspace "%s" (%s)' % (name, wid)
+        out["systemMessage"] = msg + " · rename: /bert-ws-rename <new name>"
+    return out
+
+
+def main():
+    if os.environ.get("BERT_IS_DELEGATE") == "1":
+        return 0
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    hook = {}
+    try:
+        try:
+            hook = json.loads(raw)
+        except ValueError:
+            raise bw.Fail("hook input is not JSON")
+        if not isinstance(hook, dict):
+            raise bw.Fail("hook input is not a JSON object")
+        out = run(hook)
+    except (bw.Fail, OSError) as e:
+        reason = str(e)
+        try:
+            os.makedirs(bw.KIT_SHARE, exist_ok=True)
+            with open(os.path.join(bw.KIT_SHARE, "hook.log"), "a") as f:
+                f.write("%s %s %s %s\n" % (bw.utcnow(), hook.get("session_id", "-"),
+                                           hook.get("cwd", "-"), reason))
+        except OSError:
+            pass
+        sys.stderr.write("bert: not available in this session: %s "
+                         "(claude starts anyway)\n" % reason)
+        return 2
+    sys.stdout.write(json.dumps(out) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

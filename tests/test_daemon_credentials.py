@@ -88,27 +88,20 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(Pipe.posts[1][1]["id"], "a" * 64)  # the writer's id, kept
         self.assertEqual(Pipe.posts[1][1]["from"], IDENTITY)
 
-    def test_token_wins_over_secret(self):
-        self.write("token", "derived-tok")
-        self.run_daemon({"BERT_NODE_IDENTITY": IDENTITY, "MAILBOX_SECRET": "master"},
-                        want_posts=1)
-        self.assertEqual(Pipe.posts[0][0], "Bearer derived-tok")
+    def test_secret_alone_is_refused(self):
+        # rev 3 sec. 3.2 step 2: the hive secret is not a credential any more.
+        self.write("secret", "master")
+        rc, err = self.run_daemon({"BERT_NODE_IDENTITY": IDENTITY}, want_posts=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("no longer accepted", err)
+        self.assertEqual(Pipe.posts, [])
 
     def test_token_mode_needs_identity(self):
         self.write("token", "derived-tok")
         rc, err = self.run_daemon({}, want_posts=1)
         self.assertEqual(rc, 1)
-        self.assertIn("BERT_NODE_IDENTITY", err)
+        self.assertIn("valid for one identity only", err)
         self.assertEqual(Pipe.posts, [])
-
-    def test_secret_mode_unchanged(self):
-        with open(os.path.join(self.outbox, "manual.jsonl"), "w") as f:
-            f.write(json.dumps({"kind": "status", "text": "hi"}) + "\n")
-        self.run_daemon({"BERT_NODE_IDENTITY": IDENTITY, "MAILBOX_SECRET": "master"})
-        sig = hmac.new(b"master", IDENTITY.encode(), hashlib.sha256).digest()
-        want = "Bearer " + base64.urlsafe_b64encode(sig).rstrip(b"=").decode()
-        self.assertEqual({a for a, _ in Pipe.posts}, {want})
-        self.assertEqual(len(Pipe.posts[1][1]["id"]), 32)  # generated uuid hex
 
     def test_no_credential_exits(self):
         rc, err = self.run_daemon({"BERT_NODE_IDENTITY": IDENTITY}, want_posts=1)

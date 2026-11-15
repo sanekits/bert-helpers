@@ -2,7 +2,7 @@
 # Format: tool  # gloss (bert-helpers-help prints the gloss)
 bert-ws  # This workspace's bert name: bert-ws show | bert-ws name "<text>" | bert-ws list
 bert-note  # Send bert a note from the shell, no AI session: bert-note "text" | echo text | bert-note [--thread <id>]
-bert-report  # Queue a status/alert/result/question report for the hub: bert-report -k <kind> -t "text"
+bert-report  # From a Claude session, send Bert a report: bert-report status|alert|result|question "text"
 bert-helpers-help  # This help
 bert-provision  # SessionStart provisioning hook (also called by absolute path)
-bert-daemon  # Walk-in node daemon (also launched by absolute path)
+bert-daemon  # Delivery agent: drains the outbox to the pipe (resident, or --once)

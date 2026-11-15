@@ -1,74 +1,91 @@
 #!/usr/bin/env python3
-"""bert-report — queue a walk-in report for the Bert hub.
+"""bert-report — send Bert a report from inside a Claude Code session.
 
-Appends one JSON line to this node's outbox; bert-daemon picks it up
-and delivers it. This is the manual equivalent of what the SessionStart
-hook instructs sessions to do.
+  bert-report status "starting the pricing rewrite"
+  bert-report alert "CI is red on main; blocked"
+  bert-report result "done: PR https://github.com/o/r/pull/12"
+  bert-report question "should the cache be per user?"
+  echo "long findings" | bert-report result
+  bert-report status "..." --node k-20261114-foo --ref https://github.com/o/r/pull/12
 
-  bert-report -k alert -t "build broke on stablebeast"
-  echo "deploy done" | bert-report -k result
-  bert-report -k question -t "should I merge?"
+Kinds: status | alert | result | question. -k/-t are aliases for the
+positional kind and text. The line is queued in this session's outbox;
+the node's delivery agent (bert-daemon, a delivery timer or a courier)
+takes it to Bert's hub. One-way: nothing comes back.
 
-Kinds: status (default), alert, result, question.
+It needs the session the SessionStart hook (bert-provision) set up. From
+a plain shell, use bert-note.
 """
 
 import argparse
-import json
 import os
 import sys
 
-HOME = os.path.expanduser("~")
-KIT_ETC = os.path.join(HOME, ".local", "etc", "bert-helpers")
-KIT_SHARE = os.path.join(HOME, ".local", "share", "bert-helpers")
-KINDS = ("status", "alert", "result", "question")
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.realpath(__file__))), "lib"))
+import bert_walkin as bw  # noqa: E402
 
 
-def outbox_dir():
-    try:
-        with open(os.path.join(KIT_ETC, "node.json")) as f:
-            cfg = json.load(f)
-        outbox = cfg.get("outbox")
-    except (OSError, ValueError):
-        outbox = None
-    if not outbox:
-        outbox = os.path.join(KIT_SHARE, "outbox")
-    if outbox.startswith("~"):
-        outbox = os.path.join(HOME, outbox[1:].lstrip("/"))
-    return outbox
-
-
-def queue(obj):
-    """Append one outbox line for obj; return the file it went to.
-
-    bert-note imports this, so every hand-run tool shares one writer.
-    """
-    outbox = outbox_dir()
-    os.makedirs(outbox, exist_ok=True)
-    line = json.dumps(obj)
-    path = os.path.join(outbox, "manual.jsonl")
-    with open(path, "a") as f:
-        f.write(line + "\n")
-    return path
+def die(msg):
+    sys.stderr.write("bert-report: %s\n" % msg)
+    sys.exit(1)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Queue a report for the Bert hub.")
-    ap.add_argument("-k", "--kind", default="status", choices=KINDS)
-    ap.add_argument("-t", "--text", default=None,
-                    help="message text (default: read stdin)")
-    args = ap.parse_args()
-    if args.text is not None:
-        text = args.text
+    ap = argparse.ArgumentParser(prog="bert-report", description=__doc__.split("\n\n")[0],
+                                 epilog="Kinds: " + " | ".join(bw.KINDS))
+    ap.add_argument("words", nargs="*", metavar="kind text",
+                    help="the kind, then the text (else -k/-t, else stdin)")
+    ap.add_argument("-k", "--kind", choices=bw.KINDS)
+    ap.add_argument("-t", "--text")
+    ap.add_argument("--thread", metavar="ID", help="a bert-thread id (t-YYYYMMDD-slug)")
+    ap.add_argument("--node", metavar="ID",
+                    help="the registry id you were given for this work")
+    ap.add_argument("--ref", action="append", default=[], metavar="REF",
+                    help="a PR/commit URL or owner/repo@sha (repeatable, max 10)")
+    a = ap.parse_args()
+    words = list(a.words)
+    kind = a.kind
+    if kind is None and words and words[0] in bw.KINDS:
+        kind = words.pop(0)
+    if kind is None:
+        ap.error("no kind: give one of %s first" % "|".join(bw.KINDS))
+    if a.text is not None:
+        if words:
+            ap.error("text given twice (positional and -t)")
+        text = a.text
+    elif words:
+        text = " ".join(words)
     elif not sys.stdin.isatty():
         text = sys.stdin.read()
     else:
-        ap.error("no text: pass -t or pipe stdin")
+        ap.error("no text: pass it after the kind, with -t, or on stdin")
     text = text.strip("\n")
-    if not text:
+    if not text.strip():
         ap.error("empty text")
-    path = queue({"kind": args.kind, "text": text})
-    print("queued to %s" % path)
+
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if not sid:
+        die("not inside a Claude Code session; from a shell, use bert-note")
+    try:
+        cfg = bw.load_node()
+        node_ident = bw.node_identity(cfg)
+        st = bw.read_session(sid)
+        if st is None:
+            die("no session state for %s — did the SessionStart hook run? "
+                "(see %s)" % (sid, os.path.join(bw.KIT_SHARE, "hook.log")))
+        line = bw.report_line(st, node_ident, kind, text, thread=a.thread,
+                              node=a.node, refs=a.ref)
+        bw.queue(cfg, line, sid)
+        warn = bw.delivery_warning(cfg)
+    except bw.Fail as e:
+        die(str(e))
+    print("queued %s %s for Bert (id %s)" % (kind, "report", line["id"][:8]))
+    if warn:
+        sys.stderr.write("bert-report: %s\n" % warn)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
