@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# bert-node-setup — stage 2 of the bert-helpers install: make this box a bert
+# node. Idempotent.
+#
+#   ~/.local/bin/bert-helpers/bin/bert-node-setup [--identity agent.<net>.<node>]
+#                                    [--transport resident|scheduled|courier]
+#
+# Stage 1 is the dotkit framework, and must have run first:
+#   git clone https://github.com/sanekits/bert-helpers ~/.local/bin/bert-helpers
+#   ~/.local/bin/setup.sh bert-helpers
+# That walks load-depends (dotkit, python-setup), then the kit's setup.sh.
+# This tool does only the per-machine part: records --identity/--transport in
+# node.json (other keys kept), deletes a courier node's credential, links the
+# claude.d drop-in, and runs bert-register-if-needed (hook merge,
+# /bert-ws-rename, daemon if resident).
+#
+# Transports (who delivers this box's outbox to the pipe; #11 rev 3):
+#   resident   bert-daemon runs here (started by bert-register-if-needed)
+#   scheduled  a scheduler runs `bert-daemon --once` here every minute,
+#              with this box's post key (the hive distro's systemd timer)
+#   courier    another box drains this share with ITS key (Stablebeast
+#              Windows); no credential may live here, so a leftover hive
+#              `secret` or `token` is deleted.
+# resident and scheduled need this box's post key in ~/.local/etc/bert-helpers/token
+# (bert-pipe clients/pipe-key.py new <identity> --scope post --out <that file>).
+set -u
+
+#shellcheck disable=2154
+PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
+[[ -n "${DEBUGSH:-}" ]] && set -x
+
+die() { printf 'ERROR(bert-node-setup): %s\n' "$*" >&2; exit 1; }
+
+KIT="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
+KIT_ETC="${HOME}/.local/etc/bert-helpers"
+KIT_SHARE="${HOME}/.local/share/bert-helpers"
+PY="${HOME}/.local/bin/python3"
+
+main() {
+    local identity transport f
+    identity="" transport=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --identity) identity="${2:-}"; shift 2 ;;
+            --transport) transport="${2:-}"; shift 2 ;;
+            -h|--help) sed -n '2,25p' "$0" | cut -c 3-; return 0 ;;
+            *) die "unknown argument: $1 (see --help)" ;;
+        esac
+    done
+    case "$transport" in ""|resident|scheduled|courier) ;; *) die "bad --transport $transport" ;; esac
+    [[ "$KIT" == "${HOME}/.local/bin/bert-helpers" ]] \
+        || die "kit is at $KIT, not ~/.local/bin/bert-helpers: clone it there and run ~/.local/bin/setup.sh bert-helpers"
+    [[ -x "$PY" ]] || die "$PY missing: run ~/.local/bin/setup.sh bert-helpers first (it sets up python-setup)"
+
+    mkdir -p "${KIT_ETC}" "${KIT_SHARE}/outbox" || die "mkdir failed"
+    [[ -f "${KIT_ETC}/node.json" ]] || cp "${KIT}/etc/node.json.template" "${KIT_ETC}/node.json" \
+        || die "node.json template copy failed"
+    "$PY" -I "${KIT}/lib/bert_register.py" --set-node "$identity" "$transport" \
+        || die "node.json update failed"
+
+    if [[ "$transport" == courier ]]; then
+        for f in secret token; do
+            if [[ -e "${KIT_ETC}/${f}" ]]; then
+                rm -f "${KIT_ETC}/${f}" || die "cannot delete ${KIT_ETC}/${f}"
+                echo "deleted ${KIT_ETC}/${f}: a courier node holds no credential"
+            fi
+        done
+    fi
+
+    mkdir -p "${HOME}/.local/bin/claude.d" || die "mkdir claude.d failed"
+    ln -sfn "${KIT}/bin/bert-register-if-needed" "${HOME}/.local/bin/claude.d/50-bert-register" \
+        || die "claude.d link failed"
+    "${KIT}/bin/bert-register-if-needed" -v || die "bert-register-if-needed failed (above)"
+
+    echo "node set up: kit ${KIT} @ $(cat "${KIT}/version"), etc ${KIT_ETC}, share ${KIT_SHARE}"
+}
+
+if [[ -z "${sourceMe:-}" ]]; then
+    main "$@"
+    builtin exit
+fi
+command true

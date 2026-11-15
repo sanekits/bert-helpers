@@ -134,7 +134,7 @@ def load_node():
         with open(path) as f:
             cfg = json.load(f)
     except FileNotFoundError:
-        raise Fail("%s missing (run the bert-helpers install.sh)" % path)
+        raise Fail("%s missing (run ~/.local/bin/bert-helpers/bin/bert-node-setup)" % path)
     except ValueError as e:
         raise Fail("%s is not valid JSON: %s" % (path, e))
     if not isinstance(cfg, dict):

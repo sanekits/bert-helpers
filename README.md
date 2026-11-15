@@ -17,6 +17,7 @@ Design: sanekits/bert-architecture `plans/stage3-walkin-revision.md`
   - `bert-ws`: this workspace's id and name
   - `bert-note`: a note from a plain shell
   - `bert-daemon`: the delivery agent (resident, or `--once`)
+  - `bert-node-setup`: stage 2 of the install (per-machine node setup; not on PATH)
   - `bert-register-if-needed`: re-asserts the hook registration
     (`~/.local/bin/claude.d/50-bert-register`)
 - `lib/bert_walkin.py`: shared logic (paths, identity, names store,
@@ -75,11 +76,23 @@ Every environment needs something that drains its outbox to the pipe
 
 ## Install
 
+Two stages, the dotkit convention (bert-helpers#10):
+
 ```sh
-./install.sh --identity agent.stablebeast.hive --transport scheduled
+# Stage 1, the framework. The checkout IS the kit: clone it straight into
+# ~/.local/bin (local.bin's .gitignore already ignores the directory).
+git clone https://github.com/sanekits/bert-helpers ~/.local/bin/bert-helpers
+~/.local/bin/setup.sh bert-helpers
+# Stage 2, this machine's node setup:
+~/.local/bin/bert-helpers/bin/bert-node-setup --identity agent.stablebeast.hive --transport scheduled
 ```
 
-It places the kit and runs the dotkit setup. It records
+Stage 1 walks `load-depends` (`dotkit`, then `python-setup`) and runs
+each kit's setup before this kit's own `setup.sh`, which puts the
+`_symlinks_` tools on PATH. To update: `git -C ~/.local/bin/bert-helpers
+pull --ff-only`, then both stages again. Both are idempotent.
+
+Stage 2 records
 identity/transport in `node.json`, links the claude.d drop-in, and
 runs `bert-register-if-needed`. That step merges the hook into
 `settings.json`, never overwrites it, and fails on a file that

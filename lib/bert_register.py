@@ -1,5 +1,5 @@
 """bert-register-if-needed body (#11 rev 3 sec. 4.3). Run by
-bin/bert-register-if-needed, from install.sh and from the claude.d runner.
+bin/bert-register-if-needed, from bin/bert-node-setup and from the claude.d runner.
 
 Each step is skipped when already done:
   1. (the shim) ~/.local/bin/python3 exists: python-setup's job, never ours.
@@ -115,7 +115,7 @@ def ensure_daemon(cfg):
 
 
 def set_node(ident, transport):
-    """install.sh: record identity/transport in node.json, other keys kept.
+    """bert-node-setup: record identity/transport in node.json, other keys kept.
     An unparseable node.json is a failure, never overwritten."""
     path = os.path.join(bw.KIT_ETC, "node.json")
     with open(path) as f:
@@ -137,7 +137,7 @@ def main():
         try:
             print(set_node(*sys.argv[2:4]))
         except (bw.Fail, OSError, ValueError, TypeError) as e:
-            sys.stderr.write("bert-helpers install: %s\n" % e)
+            sys.stderr.write("bert-node-setup: %s\n" % e)
             return 1
         return 0
     try:

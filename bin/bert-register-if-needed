@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bert-register-if-needed — re-assert the bert-helpers hook registration.
 # Linked as ~/.local/bin/claude.d/50-bert-register (the dotclaude claude.d
-# runner calls it every session) and called by install.sh. Body:
+# runner calls it every session) and called by bert-node-setup. Body:
 # lib/bert_register.py. #11 rev 3 sec. 4.3. Exit 2 on any failure.
 
 set -u
