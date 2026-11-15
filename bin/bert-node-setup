@@ -23,7 +23,7 @@
 #              `secret` or `token` is deleted.
 # resident and scheduled need this box's post key in ~/.local/etc/bert-helpers/token
 # (bert-pipe clients/pipe-key.py new <identity> --scope post --out <that file>).
-set -u
+set -euo pipefail
 
 #shellcheck disable=2154
 PS4='$( _0=$?; exec 2>/dev/null; realpath -- "${BASH_SOURCE[0]:-?}:${LINENO} ^$_0 ${FUNCNAME[0]:-?}()=> " )'
