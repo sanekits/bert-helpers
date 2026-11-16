@@ -57,8 +57,6 @@ class Walkin(unittest.TestCase):
         self.etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
         self.share = os.path.join(self.home, ".local", "share", "bert-helpers")
         os.makedirs(self.etc)
-        os.makedirs(os.path.join(self.home, ".local", "bin"))
-        os.symlink(sys.executable, os.path.join(self.home, ".local", "bin", "python3"))
         self.node_json({"identity": NODE, "transport": "scheduled"})
         with open(os.path.join(self.etc, "token"), "w") as f:
             f.write("bpk1_test\n")
@@ -219,8 +217,12 @@ class Walkin(unittest.TestCase):
         self.assertIn("bad session id", err)
 
     def test_missing_python_fails_loudly(self):
-        os.remove(os.path.join(self.home, ".local", "bin", "python3"))
-        rc, _, err = self.hook()
+        # A PATH with what the shim needs, but no python3.
+        nopy = os.path.join(self.tmp, "nopy")
+        os.makedirs(nopy)
+        for t in ("bash", "dirname", "readlink", "date", "mkdir"):
+            os.symlink(shutil.which(t), os.path.join(nopy, t))
+        rc, _, err = self.hook(env={"PATH": nopy})
         self.assertEqual(rc, 2)
         self.assertIn("python-setup", err)
 
@@ -431,9 +433,7 @@ class Register(unittest.TestCase):
 
     def setUp(self):
         self.home = tempfile.mkdtemp()
-        os.makedirs(os.path.join(self.home, ".local", "bin"))
-        os.symlink(sys.executable, os.path.join(self.home, ".local", "bin", "python3"))
-        etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
+        etc = self.etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
         os.makedirs(etc)
         with open(os.path.join(etc, "node.json"), "w") as f:
             json.dump({"identity": NODE, "transport": "scheduled"}, f)
@@ -490,3 +490,103 @@ class Register(unittest.TestCase):
         rc, _, err = self.reg()
         self.assertEqual(rc, 2)
         self.assertIn("not written by bert-helpers", err)
+
+
+class SetNode(unittest.TestCase):
+    """bert-node-setup's node.json step (bert_register.py --set-node)."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.etc = os.path.join(self.home, ".local", "etc", "bert-helpers")
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("BERT_", "CLAUDE", "MSYSTEM"))}
+        self.env.update(HOME=self.home)
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def set_node(self, ident, transport):
+        p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "lib", "bert_register.py"),
+                            "--set-node", ident, transport],
+                           env=self.env, capture_output=True, text=True, timeout=20)
+        return p.returncode, p.stdout, p.stderr
+
+    def node(self):
+        with open(os.path.join(self.etc, "node.json")) as f:
+            return json.load(f)
+
+    def test_seeds_from_template_0700_0600(self):
+        rc, out, err = self.set_node(NODE, "scheduled")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("created from the template", out)
+        cfg = self.node()
+        self.assertEqual((cfg["identity"], cfg["transport"]), (NODE, "scheduled"))
+        self.assertIn("pipe_url", cfg)  # from the template
+        self.assertEqual(os.stat(self.etc).st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(os.path.join(self.etc, "node.json")).st_mode & 0o777, 0o600)
+
+    def test_keeps_other_keys_and_reruns_clean(self):
+        os.makedirs(self.etc)
+        with open(os.path.join(self.etc, "node.json"), "w") as f:
+            json.dump({"pipe_url": "http://x", "name": "old", "outbox": "/o"}, f)
+        rc, out, err = self.set_node(NODE, "resident")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.node(), {"pipe_url": "http://x", "outbox": "/o",
+                                       "identity": NODE, "transport": "resident"})
+        rc, out, err = self.set_node("", "")  # nothing given: nothing changes
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.node()["transport"], "resident")
+
+    def test_courier_deletes_credentials(self):
+        os.makedirs(self.etc)
+        for name in ("secret", "token"):
+            with open(os.path.join(self.etc, name), "w") as f:
+                f.write("x\n")
+        rc, out, err = self.set_node("agent.stablebeast.host", "courier")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(os.listdir(self.etc)), ["node.json"])
+        self.assertEqual(out.count("a courier node holds no credential"), 2)
+
+    def test_scheduled_keeps_token(self):
+        os.makedirs(self.etc)
+        with open(os.path.join(self.etc, "token"), "w") as f:
+            f.write("bpk1_x\n")
+        rc, _, err = self.set_node(NODE, "scheduled")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(self.etc, "token")))
+
+    def test_bad_transport_writes_nothing(self):
+        rc, _, err = self.set_node(NODE, "carrier-pigeon")
+        self.assertEqual(rc, 1)
+        self.assertIn("not one of", err)
+        self.assertFalse(os.path.exists(self.etc))
+
+    def test_unparseable_node_json_untouched(self):
+        os.makedirs(self.etc)
+        with open(os.path.join(self.etc, "node.json"), "w") as f:
+            f.write("{nope")
+        rc, _, err = self.set_node(NODE, "scheduled")
+        self.assertEqual(rc, 1)
+        with open(os.path.join(self.etc, "node.json")) as f:
+            self.assertEqual(f.read(), "{nope")
+
+
+class HookCommand(unittest.TestCase):
+    """The Windows hook command names this checkout, $HOME-relative."""
+
+    def test_windows_command_is_home_relative(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import bert_register as br
+        import bert_walkin as bw
+        home = os.path.dirname(os.path.dirname(ROOT))
+        saved = (br.WINDOWS, bw.HOME)
+        try:
+            br.WINDOWS, bw.HOME = True, home
+            cmd = br.hook_command()
+            rel = os.path.relpath(os.path.join(BIN, "bert-provision"), home)
+            self.assertEqual(cmd, '"C:\\Program Files\\Git\\bin\\bash.exe" -c $HOME/' + rel)
+            bw.HOME = os.path.join(ROOT, "tests")  # checkout outside HOME: refuse
+            with self.assertRaises(bw.Fail):
+                br.hook_command()
+        finally:
+            br.WINDOWS, bw.HOME = saved
