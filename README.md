@@ -9,16 +9,21 @@ delivery agent takes it to bert-pipe and from there to Bert's hub.
 Design: sanekits/bert-architecture `plans/stage3-walkin-revision.md`
 (#11 rev 3). Section numbers below refer to it.
 
-## Layout (dotkit)
+## Layout
 
-- `bin/`: the tools (`_symlinks_` puts them on PATH; hooks use absolute paths).
+This repo isn't a dotkit and doesn't install itself. The `bert-helpers`
+wrapper kit in [Stabledog/local.bin](https://github.com/Stabledog/local.bin)
+installs it (see **Install** below).
+
+- `bin/`: the tools. The kit links them onto PATH; the hook and the
+  session text name them by their path in this checkout.
   - `bert-provision`: the SessionStart hook (bash shim → `lib/bert_provision.py`)
   - `bert-report`: the session send tool
   - `bert-ws`: this workspace's id and name
   - `bert-note`: a note from a plain shell
   - `bert-daemon`: the delivery agent (resident, or `--once`)
   - `bert-register-if-needed`: re-asserts the hook registration
-    (`~/.local/bin/claude.d/50-bert-register`)
+    (linked as dotclaude's `claude.d/50-bert-register`)
 - `lib/bert_walkin.py`: shared logic (paths, identity, names store,
   session state, the outbox writer). Every tool uses it, so they can't
   disagree.
@@ -75,18 +80,27 @@ Every environment needs something that drains its outbox to the pipe
 
 ## Install
 
+The `bert-helpers` kit in Stabledog/local.bin installs this repo, in
+two stages:
+
 ```sh
-./install.sh --identity agent.stablebeast.hive --transport scheduled
+setup.sh bert-helpers            # stage 1: the dotkit framework walk
+bert-node-setup --identity agent.stablebeast.hive --transport scheduled   # stage 2
 ```
 
-It places the kit and runs the dotkit setup. It records
-identity/transport in `node.json`, links the claude.d drop-in, and
-runs `bert-register-if-needed`. That step merges the hook into
-`settings.json`, never overwrites it, and fails on a file that
-doesn't parse. It also writes `/bert-ws-rename` and starts the
-daemon on `resident` nodes. A `courier` install deletes any `secret`
-or `token`, because the courier holds the key. Make the post key
-where it will be used:
+Stage 1 sets up the kit's dependencies (`dotkit`, `python-setup`),
+clones this repo to `~/workarea/bert-helpers` if it isn't there, and
+links the tools onto PATH. It never moves an existing clone:
+`bert-helpers-update` fast-forwards it, on purpose, when you deploy.
+
+Stage 2 is per machine. It records identity/transport in `node.json`,
+links the claude.d drop-in, and runs `bert-register-if-needed`. That
+step merges the hook into `settings.json`, never overwrites it, and
+fails on a file that doesn't parse. It also writes `/bert-ws-rename`
+and starts the daemon on `resident` nodes. A `courier` node gets any
+`secret` or `token` deleted, because the courier holds the key.
+
+Make the post key where it will be used:
 
 ```sh
 bert-pipe/clients/pipe-key.py new <identity> --scope post \
@@ -102,6 +116,7 @@ bert-pipe/clients/pipe-key.py new <identity> --scope post \
 - `bert-note "text"`: a note from the shell, no session.
 - `bert-ws show | name "<text>" | list`.
 - `bert-daemon [--once] [--share DIR] [--token-file FILE]`.
+- `bert-helpers-help`: one line per tool (from the kit).
 
 ## Outbox line format
 

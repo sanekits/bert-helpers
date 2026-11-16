@@ -27,8 +27,8 @@ Modes:
                               draining another box's share)
   --token-file FILE           the post key to sign with
 
-Layout (dotkit):
-  binary: ~/.local/bin/bert-helpers/bin/bert-daemon
+Layout (installed by the bert-helpers kit in Stabledog/local.bin):
+  binary: <checkout>/bin/bert-daemon, on PATH as bert-daemon
   config: ~/.local/etc/bert-helpers/ (node.json, token)
   state:  ~/.local/share/bert-helpers/ (outbox/, sessions/, daemon.lock,
           daemon.log, courier.json)

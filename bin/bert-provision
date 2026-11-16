@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # bert-provision — SessionStart hook for the Bert hive (walk-in sessions).
 #
-# A shim: the hook logic is Python (lib/bert_provision.py), run with the
-# python-setup kit's interpreter, which this kit declares in load-depends.
+# A shim: the hook logic is Python (lib/bert_provision.py), run with
+# `python3` by name. The bert-helpers kit in Stabledog/local.bin installs
+# this repo and declares python-setup, which puts python3 first on PATH.
 # Design: sanekits/bert-architecture plans/stage3-walkin-revision.md sec. 3.2.
 #
 # Exit codes (Claude Code SessionStart contract):
@@ -30,17 +31,16 @@ HELP
 
     [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && return 0
 
-    local kit py reason share="${HOME}/.local/share/bert-helpers"
+    local kit reason share="${HOME}/.local/share/bert-helpers"
     kit="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
-    py="${HOME}/.local/bin/python3"
-    if [[ ! -x "$py" ]]; then
-        reason="${py} missing (the python-setup kit owns it)"
+    if ! command -v python3 >/dev/null; then
+        reason="python3 not on PATH (the python-setup kit owns it)"
         mkdir -p "$share" 2>/dev/null \
             && printf '%s - - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" >>"${share}/hook.log"
         printf 'bert: not available in this session: %s (claude starts anyway)\n' "$reason" >&2
         return 2
     fi
-    exec "$py" -I "${kit}/lib/bert_provision.py" "$@"
+    exec python3 -I "${kit}/lib/bert_provision.py" "$@"
 }
 
 if [[ -z "${sourceMe:-}" ]]; then

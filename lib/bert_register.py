@@ -1,8 +1,9 @@
 """bert-register-if-needed body (#11 rev 3 sec. 4.3). Run by
-bin/bert-register-if-needed, from install.sh and from the claude.d runner.
+bin/bert-register-if-needed, from the bert-helpers kit's bert-node-setup
+(Stabledog/local.bin) and from the claude.d runner.
 
 Each step is skipped when already done:
-  1. (the shim) ~/.local/bin/python3 exists: python-setup's job, never ours.
+  1. (the shim) python3 is on PATH: python-setup's job, never ours.
   2. Merge the bert-provision SessionStart entry into settings.json.
      A settings.json that doesn't parse is a failure, never `{}`.
   3. Write ~/.claude/commands/bert-ws-rename.md (refuses a file it
@@ -26,10 +27,18 @@ WINDOWS = bool(os.environ.get("MSYSTEM")) or sys.platform == "win32"
 
 
 def hook_command():
-    if WINDOWS:
-        return ('"C:\\Program Files\\Git\\bin\\bash.exe" -c '
-                '$HOME/.local/bin/bert-helpers/bin/bert-provision')
-    return bw.tool_path("bert-provision")
+    """The SessionStart command: this checkout's bert-provision. On Windows
+    it's written $HOME-relative, because Git Bash and Windows Python spell
+    the home directory differently."""
+    tool = bw.tool_path("bert-provision")
+    if not WINDOWS:
+        return tool
+    rel = os.path.relpath(tool, bw.HOME)
+    if rel.startswith(".."):
+        raise bw.Fail("%s is outside %s; the hook command can't name it"
+                      % (tool, bw.HOME))
+    return ('"C:\\Program Files\\Git\\bin\\bash.exe" -c $HOME/%s'
+            % rel.replace(os.sep, "/"))
 
 
 def settings_path():
@@ -106,18 +115,30 @@ def ensure_daemon(cfg):
         return "daemon: not needed (transport %s)" % bw.transport(cfg)
     if bw.lock_is_held(os.path.join(bw.KIT_SHARE, "daemon.lock")):
         return "daemon: running"
-    py = os.path.join(bw.HOME, ".local", "bin", "python3")
     os.makedirs(bw.KIT_SHARE, exist_ok=True)
-    subprocess.Popen([py, bw.tool_path("bert-daemon")], stdin=subprocess.DEVNULL,
+    # The interpreter running this (python3 by name, from the shim).
+    subprocess.Popen([sys.executable, bw.tool_path("bert-daemon")], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
     return "daemon: started"
 
 
 def set_node(ident, transport):
-    """install.sh: record identity/transport in node.json, other keys kept.
-    An unparseable node.json is a failure, never overwritten."""
+    """bert-node-setup: record identity/transport in node.json, other keys
+    kept. A missing node.json starts from etc/node.json.template; an
+    unparseable one is a failure, never overwritten. A courier node holds
+    no credential (the courier signs with its own key), so a leftover
+    `secret` or `token` is deleted."""
+    if transport and transport not in bw.TRANSPORTS:
+        raise bw.Fail("transport %r is not one of %s"
+                      % (transport, "|".join(bw.TRANSPORTS)))
+    msgs = []
+    os.makedirs(bw.KIT_ETC, mode=0o700, exist_ok=True)
     path = os.path.join(bw.KIT_ETC, "node.json")
+    if not os.path.exists(path):
+        with open(os.path.join(bw.KIT_ROOT, "etc", "node.json.template")) as f:
+            bw.write_json_atomic(path, json.load(f), mode=0o600)
+        msgs.append("node.json: created from the template")
     with open(path) as f:
         cfg = json.load(f)
     if not isinstance(cfg, dict):
@@ -129,7 +150,14 @@ def set_node(ident, transport):
         cfg["transport"] = transport
     bw.write_json_atomic(path, cfg, mode=0o600)
     bw.load_node()  # validates transport
-    return "node.json: %s" % json.dumps(cfg, sort_keys=True)
+    msgs.append("node.json: %s" % json.dumps(cfg, sort_keys=True))
+    if bw.transport(cfg) == "courier":
+        for name in ("secret", "token"):
+            cred = os.path.join(bw.KIT_ETC, name)
+            if os.path.lexists(cred):
+                os.remove(cred)
+                msgs.append("deleted %s: a courier node holds no credential" % cred)
+    return "\n".join(msgs)
 
 
 def main():
@@ -137,7 +165,7 @@ def main():
         try:
             print(set_node(*sys.argv[2:4]))
         except (bw.Fail, OSError, ValueError, TypeError) as e:
-            sys.stderr.write("bert-helpers install: %s\n" % e)
+            sys.stderr.write("bert-node-setup: %s\n" % e)
             return 1
         return 0
     try:

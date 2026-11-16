@@ -1,8 +1,0 @@
-# Tools exported to PATH by dotkit setup
-# Format: tool  # gloss (bert-helpers-help prints the gloss)
-bert-ws  # This workspace's bert name: bert-ws show | bert-ws name "<text>" | bert-ws list
-bert-note  # Send bert a note from the shell, no AI session: bert-note "text" | echo text | bert-note [--thread <id>]
-bert-report  # From a Claude session, send Bert a report: bert-report status|alert|result|question "text"
-bert-helpers-help  # This help
-bert-provision  # SessionStart provisioning hook (also called by absolute path)
-bert-daemon  # Delivery agent: drains the outbox to the pipe (resident, or --once)
