@@ -113,9 +113,12 @@ class Mailbox:
         except (urllib.error.URLError, OSError) as e:
             raise Transient(str(getattr(e, "reason", e)))
         try:
-            return json.loads(body)
+            obj = json.loads(body)
         except ValueError:
-            raise bw.Fail("pipe sent non-JSON on %s %s" % (method, path))
+            obj = None
+        if not isinstance(obj, dict):
+            raise bw.Fail("pipe sent no JSON object on %s %s" % (method, path))
+        return obj
 
     def watermark(self):
         """The id of the latest message posted here (one KV read)."""

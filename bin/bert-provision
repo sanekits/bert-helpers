@@ -23,7 +23,8 @@ main() {
             cut -c 13- <<'HELP'
             bert-provision — SessionStart hook for the Bert hive.
             The AI tool runs it at session start; you don't run it by hand.
-            It tells the session it is a spoke and how to reach Bert (bert-report).
+            It tells the session it is a spoke and how to reach Bert (bert-report,
+            bert-ask).
             See bert-ws for this workspace's identity and name.
 HELP
             return 0 ;;
