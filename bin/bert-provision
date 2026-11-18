@@ -8,8 +8,9 @@
 #
 # Exit codes (Claude Code SessionStart contract):
 #   0  context injected, or a delegate session (BERT_IS_DELEGATE=1: silent)
-#   2  bert is not available in this session; the reason is on stderr and in
-#      ~/.local/share/bert-helpers/hook.log. The session starts anyway.
+#   2  bert is not available in this session; a short reason is on stderr,
+#      the full one in ~/.local/share/bert-helpers/hook.log. The session
+#      starts anyway.
 
 set -u
 
@@ -35,10 +36,10 @@ HELP
     local kit reason share="${HOME}/.local/share/bert-helpers"
     kit="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
     if ! command -v python3 >/dev/null; then
-        reason="python3 not on PATH (the python-setup kit owns it)"
+        reason="python3 not on PATH (python-setup kit)"
         mkdir -p "$share" 2>/dev/null \
             && printf '%s - - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" >>"${share}/hook.log"
-        printf 'bert: not available in this session: %s (claude starts anyway)\n' "$reason" >&2
+        printf 'bert: unavailable: %s\n' "$reason" >&2
         return 2
     fi
     exec python3 -I "${kit}/lib/bert_provision.py" "$@"

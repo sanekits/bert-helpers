@@ -106,13 +106,24 @@ fails on a file that doesn't parse. It also writes `/bert-ws-rename`
 and starts the daemon on `resident` nodes. A `courier` node gets any
 `secret` or `token` deleted, because the courier holds the key.
 
-Make the post key where it will be used:
+Then enrol the node's keys, on the node, after stage 2:
 
 ```sh
-bert-pipe/clients/pipe-key.py new <identity> --scope post \
-    --out ~/.local/etc/bert-helpers/token --label "<what>"
-# PR the printed keyring.tsv line to bert-pipe; after landing: pipe-key.py sync
+bert-enrol
 ```
+
+It resolves the node's identity from `node.json` (you never type it),
+makes each key the node lacks in `~/.local/etc/bert-helpers/` (the
+`token` post key, except on a courier node, and the `read-token` read
+key for `bert-ask`), mode 0600, never overwriting one, and prints their
+`keyring.tsv` lines: hashes only, the keys never leave the machine.
+Send the lines to Bert; he adds them to bert-pipe `keyring.tsv` and
+runs `pipe-key.py sync`. The keys follow bert-pipe
+`clients/pipe-key.py new`'s format, so its `sync` checks every line.
+
+Until then the SessionStart hook says, in one line that fits Claude
+Code's truncated hook display, `bert: unavailable: no post key; run
+bert-enrol`. The full reason is in `~/.local/share/bert-helpers/hook.log`.
 
 ### Les's logins: WSL (`lesma`) and the Mac
 
@@ -120,26 +131,17 @@ Both are `resident`. The daemon needs no unit, timer or launchd job. The
 SessionStart hook starts it whenever its lock isn't held, so the first
 session after a reboot or a WSL shutdown brings it back. Order matters.
 A daemon that signs in with an unenrolled key gets a 401 and backs off
-for an hour, so stage 2 runs **after** the key is synced.
+for an hour, so don't start `claude` between `bert-enrol` and the sync.
+(Before `bert-enrol` there is no key, and the daemon stage 2 starts
+exits at once, so stage 2 can go first.)
 
 1. Stage 1: `setup.sh bert-helpers` (needs `dotkit`, `python-setup`,
    `dotclaude`).
-2. Make the key in place. It never leaves the machine; only the
-   keyring line does:
-
-   ```sh
-   gh api repos/sanekits/bert-pipe/contents/clients/pipe-key.py \
-       -H 'Accept: application/vnd.github.raw' > /tmp/pipe-key.py
-   (umask 077; mkdir -p ~/.local/etc/bert-helpers)
-   python3 -I /tmp/pipe-key.py new <identity> --scope post \
-       --out ~/.local/etc/bert-helpers/token --label "<what>"
-   ```
-
-3. PR the printed line to bert-pipe `keyring.tsv`, land it, then run
-   `pipe-key.py sync`.
-4. Stage 2, in an interactive shell: `bert-node-setup --identity
+2. Stage 2, in an interactive shell: `bert-node-setup --identity
    <identity> --transport resident`.
-5. Prove it with the #18 G6 test. Start `claude` there; the first reply
+3. `bert-enrol`. Send Bert the lines it prints; wait until he confirms
+   they're synced.
+4. Prove it with the #18 G6 test. Start `claude` there; the first reply
    shows the spoke text. Say "tell Bert X"; it runs `bert-report
    question "X"`, and within about 2 minutes the report reaches the hub
    with origin `<identity>`.
@@ -153,6 +155,8 @@ for an hour, so stage 2 runs **after** the key is synced.
   and `bert-ask --fetch <question id> [--wait DUR]`: see **Asking Bert**.
 - `bert-note "text"`: a note from the shell, no session.
 - `bert-ws show | name "<text>" | list`.
+- `bert-enrol`: make this node's missing post/read keys and print the
+  keyring lines to send Bert. No arguments.
 - `bert-daemon [--once] [--share DIR] [--token-file FILE]`.
 - `bert-helpers-help`: one line per tool (from the kit).
 
@@ -187,12 +191,7 @@ because a Claude Code tool call is capped at 10 minutes, and to relay
 the answer when it's notified.
 
 **Read key.** Every node that asks needs one, made where it's used,
-like the post key:
-
-```sh
-bert-pipe/clients/pipe-key.py new <node identity> --scope read \
-    --out ~/.local/etc/bert-helpers/read-token --label "<what>: bert-ask"
-```
+like the post key. `bert-enrol` makes it.
 
 Without it, `bert-ask` fails before it asks.
 

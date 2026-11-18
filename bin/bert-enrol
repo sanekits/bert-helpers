@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""bert-enrol — make this node's missing pipe keys and print what Bert needs.
+
+  bert-enrol
+
+No arguments: the identity is the node's own, resolved exactly as the
+SessionStart hook and bert-daemon resolve it (node.json, see bert-ws).
+It makes each key the node lacks, in ~/.local/etc/bert-helpers/:
+
+  token        post key: bert-daemon signs this node's reports with it
+               (not on a courier node: the courier holds that key)
+  read-token   read key: bert-ask collects Bert's answers with it
+
+Each key is made here and never leaves this machine (mode 0600; an
+existing key is never overwritten). Only its keyring.tsv line, a hash,
+is printed. Send those lines to Bert: he adds them to bert-pipe's
+keyring.tsv and syncs. Start Claude Code after he confirms; a key used
+before the sync is refused, and bert-daemon then waits an hour before
+trying again.
+
+Exit codes: 0 keys made, or none missing; 1 failure (reason on stderr).
+"""
+
+import os
+import socket
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.realpath(__file__))), "lib"))
+import bert_walkin as bw  # noqa: E402
+
+
+def present(path):
+    """True for a key on disk, False for none. An empty file is neither:
+    the hook treats it as missing, but O_EXCL can't replace it."""
+    try:
+        with open(path) as f:
+            if f.read().strip():
+                return True
+    except FileNotFoundError:
+        return False
+    raise bw.Fail("%s exists but is empty; remove it and run bert-enrol again"
+                  % path)
+
+
+def main(argv):
+    if argv[1:2] in (["-h"], ["--help"]):
+        sys.stdout.write(__doc__)
+        return 0
+    if len(argv) > 1:
+        sys.stderr.write("bert-enrol: takes no arguments (see --help)\n")
+        return 2
+    try:
+        cfg = bw.load_node()
+        ident = bw.node_identity(cfg)
+        host = bw._sanitize(socket.gethostname()) or "node"
+        # Check every key before making any: a key made without its line
+        # printed is one nobody can enrol (a re-run would keep it).
+        want = [(s, p, present(p)) for s, p in bw.wanted_keys(cfg)]
+        kept = [(s, p) for s, p, have in want if have]
+        made = []
+        for scope, path, have in want:
+            if have:
+                continue
+            use = "bert-report" if scope == "post" else "bert-ask"
+            label = ("%s %s (%s)" % (host, use, scope))[:bw.KEY_LABEL_MAX]
+            made.append((scope, path, bw.make_key(path, ident, scope, label)))
+    except (bw.Fail, OSError) as e:
+        sys.stderr.write("bert-enrol: %s\n" % e)
+        return 1
+    out = ["bert-enrol: node %s" % ident]
+    for scope, path in kept:
+        out.append("  %s key: already at %s (left as is)" % (scope, path))
+    for scope, path, _ in made:
+        out.append("  %s key: made %s" % (scope, path))
+    if not made:
+        out.append("Nothing to enrol.")
+    else:
+        out += ["",
+                "Send Bert these keyring lines (hashes only; the keys stay here):",
+                ""]
+        out += [line for _, _, line in made]
+        out += ["",
+                "He adds them to bert-pipe keyring.tsv and syncs. Start Claude "
+                "Code after he confirms:",
+                "a key used before the sync is refused, and bert-daemon then "
+                "waits an hour."]
+    sys.stdout.write("\n".join(out) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

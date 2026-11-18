@@ -10,6 +10,7 @@ turn it into their loud exit. Nothing here falls back to a guessed
 value.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -54,7 +55,16 @@ NAMES_FILE = "bert-names.json"
 
 
 class Fail(Exception):
-    """A loud failure. str(e) is the one-line reason."""
+    """A loud failure. str(e) is the one-line reason.
+
+    `short`, when given, is the form for a screen that truncates (the
+    SessionStart hook's stderr line, bert-helpers#18): a few words and a
+    command the reader can type as is. The full reason still goes to
+    hook.log."""
+
+    def __init__(self, msg, short=None):
+        super().__init__(msg)
+        self.short = short
 
 
 # ------------------------------------------------------------- helpers
@@ -232,8 +242,9 @@ def check_delivery_configured(cfg):
     except OSError:
         ok = False
     if not ok:
-        raise Fail("no post key at %s (enrol one: bert-pipe clients/pipe-key.py "
-                   "new <identity> --scope post)" % tok)
+        raise Fail("no post key at %s; run bert-enrol (it makes this node's "
+                   "keys and prints the keyring lines to send Bert)" % tok,
+                   short="no post key; run bert-enrol")
 
 
 def delivery_warning(cfg):
@@ -282,11 +293,51 @@ def read_key(node_ident):
     except OSError as e:
         raise Fail("cannot read %s: %s" % (path, e))
     if not key:
-        raise Fail("no read key at %s, so answers can't be collected here. "
-                   "Make one: bert-pipe clients/pipe-key.py new %s --scope read "
-                   "--out %s, then PR its keyring.tsv line to bert-pipe"
-                   % (path, node_ident, path))
+        raise Fail("no read key at %s for %s, so answers can't be collected "
+                   "here; run bert-enrol" % (path, node_ident))
     return key
+
+
+# ------------------------------------------------------------ enrolment
+
+POST_KEY = "token"
+READ_KEY = "read-token"
+KEY_LABEL_MAX = 64     # bert-pipe pipe-key.py LABEL_RE: 1-64 printable
+
+
+def wanted_keys(cfg):
+    """[(scope, path)] the node needs on its own disk. A courier node's
+    post key is the courier's (sec. 1.3); everyone who asks reads."""
+    keys = [] if transport(cfg) == "courier" \
+        else [("post", os.path.join(KIT_ETC, POST_KEY))]
+    return keys + [("read", os.path.join(KIT_ETC, READ_KEY))]
+
+
+def make_key(path, ident, scope, label):
+    """Generate an enrolled key at `path` and return its keyring.tsv line.
+
+    The same contract as bert-pipe clients/pipe-key.py `new`: a `bpk1_`
+    token from 32 random bytes, written O_EXCL mode 0600 (never
+    overwritten), and the line `identity scope sha256 label date`. The
+    token never leaves this box; only the hash goes in the line.
+    bert-pipe's `pipe-key.py sync` validates every keyring line, so a
+    line that drifted from its format fails there, loudly."""
+    if not IDENT_RE.match(ident):
+        raise Fail("bad identity %r" % (ident,))
+    if not (0 < len(label) <= KEY_LABEL_MAX) or \
+            any(not (0x20 <= ord(c) <= 0x7E) for c in label):
+        raise Fail("bad key label %r (1-64 printable chars)" % (label,))
+    token = "bpk1_" + secrets.token_urlsafe(32)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise Fail("refusing to overwrite %s" % path)
+    with os.fdopen(fd, "w") as f:
+        f.write(token + "\n")
+    h = hashlib.sha256(token.encode()).hexdigest()
+    return "\t".join((ident, scope, h, label,
+                      datetime.now(timezone.utc).date().isoformat()))
 
 
 # ----------------------------------------------------------- workspaces
