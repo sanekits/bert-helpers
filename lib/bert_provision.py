@@ -1,7 +1,8 @@
 """SessionStart hook body (sec. 3.2). Run by bin/bert-provision.
 
 stdin: the hook JSON (session_id, source, cwd). stdout: hook JSON only.
-Failure: one hook.log line, one stderr line, exit 2, no state written.
+Failure: one hook.log line (the full reason), one short stderr line,
+exit 2, no state written.
 """
 
 import json
@@ -117,8 +118,10 @@ def main():
                                            hook.get("cwd", "-"), reason))
         except OSError:
             pass
-        sys.stderr.write("bert: not available in this session: %s "
-                         "(claude starts anyway)\n" % reason)
+        # One short line: Claude Code truncates hook stderr at about 120
+        # chars, and the bracketed hook path eats half (bert-helpers#18).
+        sys.stderr.write("bert: unavailable: %s\n"
+                         % (getattr(e, "short", None) or reason))
         return 2
     sys.stdout.write(json.dumps(out) + "\n")
     return 0

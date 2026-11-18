@@ -180,7 +180,7 @@ class Walkin(unittest.TestCase):
         rc, out, err = self.hook(cwd=self.tmp)
         self.assertEqual(rc, 2)
         self.assertEqual(out, "")
-        self.assertIn("bert: not available in this session: not inside a git working tree", err)
+        self.assertIn("bert: unavailable: not inside a git working tree", err)
         self.assertIn("not inside a git working tree", self.hook_log())
         self.assertFalse(os.path.exists(os.path.join(self.share, "sessions", SID + ".json")))
 
@@ -197,7 +197,16 @@ class Walkin(unittest.TestCase):
         os.remove(os.path.join(self.etc, "token"))
         rc, out, err = self.hook()
         self.assertEqual(rc, 2)
-        self.assertIn("no post key", err)
+        # bert-helpers#18: Claude Code shows "[<hook path>] <stderr>" and
+        # truncates near 120 chars. The whole remedy must fit beside a
+        # real hook path, with nothing left for the reader to fill in.
+        self.assertEqual(err, "bert: unavailable: no post key; run bert-enrol\n")
+        shown = "[/Users/lesma/workarea/bert-helpers/bin/bert-provision] " + err.strip()
+        self.assertLessEqual(len(shown), 120)
+        self.assertNotIn("<", err)
+        # the full reason, with the path, is in hook.log
+        self.assertIn("no post key at %s; run bert-enrol"
+                      % os.path.join(self.etc, "token"), self.hook_log())
 
     def test_courier_node_needs_courier_json(self):
         self.node_json({"identity": "agent.stablebeast.host", "transport": "courier"})

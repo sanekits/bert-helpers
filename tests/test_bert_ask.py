@@ -274,7 +274,7 @@ class Ask(unittest.TestCase):
         rc, out, err = self.ask("anyone?")
         self.assertEqual(rc, 1)
         self.assertIn("no read key at", err)
-        self.assertIn("pipe-key.py new %s --scope read" % NODE, err)
+        self.assertIn("run bert-enrol", err)
         self.assertEqual(self.outbox(), [])
 
     def test_refused_read_key(self):
