@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""bert-ask — ask Bert a question and wait for his answer.
+
+  bert-ask "which repo owns the brief schedule?"
+  bert-ask "follow-up" --thread t-20261118-brief-schedule
+  bert-ask "..." --wait 10m
+  bert-ask --fetch <question id>            # a late answer, checked once
+  bert-ask --fetch <question id> --wait 5m  # ... or waited for
+
+From a Claude Code session, run it in the background (a tool call is
+capped at 10 minutes, and Bert can take longer). It queues the question
+in this session's outbox with `want: answer`; the node's delivery agent
+takes it to Bert's hub, as for bert-report. Bert answers into this
+node's mailbox (`kind: answer`, `re: <question id>`). bert-ask polls
+that mailbox with the node's enrolled read key, stores every answer
+under ~/.local/share/bert-helpers/answers/ before acking it, prints the
+one for its question and exits 0.
+
+Exit codes:
+  0  the answer is on stdout
+  1  failure (the reason is on stderr)
+  2  usage
+  3  no answer within --wait: stdout names the question id; collect it
+     later with bert-ask --fetch <id>
+
+Anything else in the mailbox is stored in unexpected.jsonl, acked and
+reported on stderr; nothing acts on it (bert-pipe docs/mailbox-v1.md,
+Answers: answers are the only downlink).
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.realpath(__file__))), "lib"))
+import bert_walkin as bw  # noqa: E402
+
+DEFAULT_WAIT = 30 * 60
+MAX_WAIT = 24 * 3600
+POLL_EVERY = 15          # seconds between watermark checks (one KV read each)
+LIST_EVERY = 120         # full list at least this often: KV reads are eventually consistent
+HTTP_TIMEOUT = 15
+ANSWER_KEEP_DAYS = 30
+QID_RE = re.compile(r"^[0-9a-f]{32}$")   # bert-ask question ids (report_line: uuid4 hex)
+# Cloudflare's edge blocks non-browser User-Agents (403/1010); same as bert-daemon.
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/131.0.0.0 Safari/537.36")
+
+
+def die(msg, code=1):
+    sys.stderr.write("bert-ask: %s\n" % msg)
+    sys.exit(code)
+
+
+def note(msg):
+    sys.stderr.write("bert-ask: %s\n" % msg)
+
+
+def duration(s):
+    """`90s`, `10m`, `2h`; a bare number is minutes."""
+    m = re.match(r"^(\d+)([smh]?)$", s.strip())
+    if not m:
+        raise argparse.ArgumentTypeError("%r: want e.g. 90s, 10m, 2h" % s)
+    secs = int(m.group(1)) * {"s": 1, "m": 60, "": 60, "h": 3600}[m.group(2)]
+    if secs > MAX_WAIT:
+        raise argparse.ArgumentTypeError("%r: at most 24h" % s)
+    return secs
+
+
+def fmt_dur(secs):
+    return "%dm" % (secs // 60) if secs % 60 == 0 and secs else "%ds" % secs
+
+
+class Transient(Exception):
+    """Pipe unreachable or 5xx: worth another try before the deadline."""
+
+
+class Mailbox:
+    """This node's mailbox on bert-pipe, read with its read key."""
+
+    def __init__(self, url, node, key):
+        q = urllib.parse.quote(node, safe="")
+        self.box = "%s/v1/mailboxes/%s" % (url, q)
+        self.poll = "%s/v1/chat/poll/%s" % (url, q)
+        self.node = node
+        self.key = key
+
+    def _call(self, url, method="GET"):
+        path = urllib.parse.urlsplit(url).path
+        req = urllib.request.Request(
+            url, method=method, data=b"" if method == "POST" else None,
+            headers={"Authorization": "Bearer " + self.key, "User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+                body = r.read()
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                raise Transient("pipe status %d" % e.code)
+            if e.code in (401, 403):
+                raise bw.Fail("pipe refused the read key for %s (%d): not enrolled, "
+                              "revoked, or enrolled for another identity"
+                              % (self.node, e.code))
+            raise bw.Fail("pipe status %d on %s %s" % (e.code, method, path))
+        except (urllib.error.URLError, OSError) as e:
+            raise Transient(str(getattr(e, "reason", e)))
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            obj = None
+        if not isinstance(obj, dict):
+            raise bw.Fail("pipe sent no JSON object on %s %s" % (method, path))
+        return obj
+
+    def watermark(self):
+        """The id of the latest message posted here (one KV read)."""
+        return self._call(self.poll).get("latest")
+
+    def messages(self):
+        out = self._call(self.box + "/messages?max=100").get("messages")
+        if not isinstance(out, list):
+            raise bw.Fail("pipe list reply has no messages array")
+        return out
+
+    def ack(self, mid):
+        self._call("%s/messages/%s/ack" % (self.box, urllib.parse.quote(mid, safe="")),
+                   method="POST")
+
+
+# ---------------------------------------------------------- local store
+
+def answers_dir():
+    return os.path.join(bw.KIT_SHARE, "answers")
+
+
+def answer_path(qid):
+    return os.path.join(answers_dir(), qid + ".json")
+
+
+def stored_answer(qid):
+    try:
+        with open(answer_path(qid)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except ValueError as e:
+        raise bw.Fail("%s is not valid JSON: %s" % (answer_path(qid), e))
+
+
+def store_unexpected(env, reason):
+    """Append env to unexpected.jsonl once (by id); True if it's new."""
+    path = os.path.join(bw.KIT_SHARE, "unexpected.jsonl")
+    mid = env.get("id")
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    if json.loads(line).get("envelope", {}).get("id") == mid:
+                        return False
+                except (ValueError, AttributeError):
+                    continue
+    except FileNotFoundError:
+        pass
+    os.makedirs(bw.KIT_SHARE, exist_ok=True)
+    rec = {"stored": bw.utcnow(), "reason": reason, "envelope": env}
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, (json.dumps(rec, ensure_ascii=True) + "\n").encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+def store(env):
+    """Store one mailbox envelope durably. Returns a stderr note or None."""
+    re_ = env.get("re")
+    if env.get("kind") != "answer":
+        reason = "unexpected kind %r from %s" % (env.get("kind"), env.get("from"))
+    elif not (isinstance(re_, str) and QID_RE.match(re_)):
+        reason = "answer with a bad re %r" % (re_,)
+    elif not isinstance(env.get("text"), str):
+        reason = "answer to %s without text" % re_
+    else:
+        have = stored_answer(re_)
+        if have is None:
+            os.makedirs(answers_dir(), exist_ok=True)
+            bw.write_json_atomic(answer_path(re_), env, mode=0o600)
+            return None
+        if have.get("id") == env.get("id"):
+            return None                         # redelivery: already stored
+        reason = "a second answer to %s" % re_
+    if store_unexpected(env, reason):
+        return "%s; stored in %s, not acted on" % (
+            reason, os.path.join(bw.KIT_SHARE, "unexpected.jsonl"))
+    return None
+
+
+def sweep(box):
+    """Store, then ack, everything in the mailbox (at-least-once)."""
+    for env in box.messages():
+        if not (isinstance(env, dict) and isinstance(env.get("id"), str)):
+            raise bw.Fail("pipe returned a message without an id: %r" % (env,))
+        msg = store(env)
+        if msg:
+            note(msg)
+        box.ack(env["id"])
+
+
+def prune_answers():
+    cutoff = time.time() - ANSWER_KEEP_DAYS * 86400
+    try:
+        names = os.listdir(answers_dir())
+    except FileNotFoundError:
+        return
+    for n in names:
+        p = os.path.join(answers_dir(), n)
+        try:
+            if n.endswith(".json") and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- main
+
+def wait_for(box, qid, wait):
+    """The stored answer to qid, or None at the deadline."""
+    deadline = time.time() + wait
+    seen = object()          # forces a full list on the first pass
+    last_list = 0.0
+    warned = False
+    while True:
+        ans = stored_answer(qid)
+        if ans is not None:
+            return ans
+        now = time.time()
+        try:
+            mark = box.watermark()
+            if mark != seen or now - last_list >= LIST_EVERY:
+                sweep(box)
+                seen, last_list = mark, now
+                ans = stored_answer(qid)
+                if ans is not None:
+                    return ans
+            warned = False
+        except Transient as e:
+            if not warned:
+                note("pipe unreachable (%s); still waiting" % e)
+                warned = True
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        time.sleep(min(POLL_EVERY, left))
+
+
+def show(ans, qid):
+    sys.stdout.write(ans["text"].rstrip("\n") + "\n")
+    meta = "answer from %s to question %s" % (ans.get("from", "?"), qid)
+    if ans.get("thread"):
+        meta += "; thread %s (a follow-up: bert-ask --thread %s \"...\")" % (
+            ans["thread"], ans["thread"])
+    note(meta)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="bert-ask", description=__doc__.split("\n\n")[0])
+    ap.add_argument("words", nargs="*", metavar="question",
+                    help="the question (else stdin)")
+    ap.add_argument("--fetch", metavar="ID", help="collect the answer to an earlier question")
+    ap.add_argument("--wait", type=duration, metavar="DUR",
+                    help="how long to wait: 90s, 10m, 2h (default 30m; "
+                         "with --fetch, one check)")
+    ap.add_argument("--thread", metavar="ID", help="a bert-thread id (t-YYYYMMDD-slug)")
+    ap.add_argument("--node", metavar="ID",
+                    help="the registry id you were given for this work")
+    ap.add_argument("--ref", action="append", default=[], metavar="REF",
+                    help="a PR/commit URL or owner/repo@sha (repeatable, max 10)")
+    a = ap.parse_args()
+
+    if a.fetch is not None:
+        if a.words or a.thread or a.node or a.ref:
+            ap.error("--fetch takes only a question id (and --wait)")
+        if not QID_RE.match(a.fetch):
+            ap.error("--fetch %r: not a bert-ask question id" % a.fetch)
+        qid, wait, text = a.fetch, a.wait or 0, None
+    else:
+        qid = None
+        if a.words:
+            text = " ".join(a.words)
+        elif not sys.stdin.isatty():
+            text = sys.stdin.read()
+        else:
+            ap.error("no question: pass it as arguments or on stdin")
+        text = text.strip("\n")
+        if not text.strip():
+            ap.error("empty question")
+        wait = DEFAULT_WAIT if a.wait is None else a.wait
+
+    try:
+        cfg = bw.load_node()
+        node_ident = bw.node_identity(cfg)
+        box = Mailbox(bw.pipe_url(cfg), node_ident, bw.read_key(node_ident))
+        prune_answers()
+        if text is not None:
+            sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+            if not sid:
+                die("not inside a Claude Code session (bert-ask needs the "
+                    "session the SessionStart hook set up)")
+            st = bw.read_session(sid)
+            if st is None:
+                die("no session state for %s — did the SessionStart hook run? "
+                    "(see %s)" % (sid, os.path.join(bw.KIT_SHARE, "hook.log")))
+            line = bw.report_line(st, node_ident, "question", text, thread=a.thread,
+                                  node=a.node, refs=a.ref, want="answer")
+            bw.queue(cfg, line, sid)
+            qid = line["id"]
+            note("asked Bert (question %s); waiting up to %s" % (qid, fmt_dur(wait)))
+            warn = bw.delivery_warning(cfg)
+            if warn:
+                note(warn)
+        ans = wait_for(box, qid, wait)
+    except bw.Fail as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        if qid is None:
+            die("interrupted before asking")
+        die("interrupted; collect the answer later: bert-ask --fetch %s" % qid)
+    if ans is None:
+        sys.stdout.write("no answer yet to question %s; collect it later: "
+                         "bert-ask --fetch %s\n" % (qid, qid))
+        return 3
+    show(ans, qid)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

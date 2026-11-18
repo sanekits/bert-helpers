@@ -15,6 +15,7 @@ import bert_walkin as bw  # noqa: E402
 
 def awareness(st, name, created, coder_ws):
     tx = bw.tool_path("bert-report")
+    ask = bw.tool_path("bert-ask")
     ws_tool = bw.tool_path("bert-ws")
     wid = st["ws"].get("sub") or st["ws"]["tree"]
     parts = [
@@ -46,12 +47,22 @@ def awareness(st, name, created, coder_ws):
         "If you were given a `Node:` id for this work, add `--node <id>`. Add "
         "`--ref <url>` for PRs or commits you made.")
     parts.append(
-        "When Les says \"send Bert X\" or \"tell Bert X\", use bert-report. It is "
-        "your only way to reach Bert: never GitHub, email or any other channel. "
-        "Bert isn't a Claude Code session, so SendMessage can't reach him. It's "
-        "one-way: reports go to Bert's hub (agent.bert.hub) and nothing comes "
-        "back, so don't wait for or promise a reply. Bert may act on a question "
-        "later, in a new task.")
+        "When Les says \"send Bert X\" or \"tell Bert X\", use bert-report. "
+        "bert-report and bert-ask are your only ways to reach Bert: never GitHub, "
+        "email or any other channel. Bert isn't a Claude Code session, so "
+        "SendMessage can't reach him. bert-report is one-way: reports go to "
+        "Bert's hub (agent.bert.hub) and nothing comes back, so don't wait for "
+        "or promise a reply to one.")
+    parts.append(
+        "When Les says \"ask Bert X\", or you need an answer only Bert has, run\n"
+        "  %s \"<question>\"\n"
+        "as a background command (run_in_background): a tool call is capped at "
+        "10 minutes and Bert can take up to 30. Keep working. When you're "
+        "notified that it finished, read its output and relay Bert's answer to "
+        "Les. Exit 0: the answer is on stdout. Exit 3: no answer yet; it printed "
+        "the question id, and `%s --fetch <id>` collects the answer later. If "
+        "Bert's answer names a thread, ask a follow-up with `--thread <id>`."
+        % (ask, ask))
     return "\n\n".join(parts)
 
 

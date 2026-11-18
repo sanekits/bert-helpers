@@ -19,6 +19,7 @@ installs it (see **Install** below).
   session text name them by their path in this checkout.
   - `bert-provision`: the SessionStart hook (bash shim → `lib/bert_provision.py`)
   - `bert-report`: the session send tool
+  - `bert-ask`: ask Bert and wait for his answer (#14)
   - `bert-ws`: this workspace's id and name
   - `bert-note`: a note from a plain shell
   - `bert-daemon`: the delivery agent (resident, or `--once`)
@@ -28,11 +29,14 @@ installs it (see **Install** below).
   session state, the outbox writer). Every tool uses it, so they can't
   disagree.
 - `~/.local/etc/bert-helpers/`: `node.json` (`identity`, `transport`,
-  `pipe_url`, `outbox`) and `token`, the box's enrolled `post` key.
-  The hive secret is **not** accepted (sec. 3.2 step 2).
+  `pipe_url`, `outbox`), `token`, the box's enrolled `post` key, and
+  `read-token`, its enrolled `read` key (only `bert-ask` uses it). The
+  hive secret is **not** accepted (sec. 3.2 step 2).
 - `~/.local/share/bert-helpers/`: `outbox/` (`<session>.jsonl`,
   `manual.jsonl`; `*.draining` = claimed by the daemon), `sessions/`,
-  `courier.json`, `hook.log`, `daemon.log`, `rejected.jsonl`.
+  `courier.json`, `hook.log`, `daemon.log`, `rejected.jsonl`, and
+  `bert-ask`'s `answers/<question id>.json` (kept 30 days) and
+  `unexpected.jsonl`.
 - `<git dir>/bert-names.json`: workspace ids and names for this tree
   (sec. 1.2). It's never committed, and every worktree has its own.
 
@@ -145,17 +149,60 @@ for an hour, so stage 2 runs **after** the key is synced.
 - `bert-report <kind> "<text>" [--thread <id>] [--node <id>] [--ref <url>]...`:
   the kind is `status|alert|result|question`, and `-k`/`-t` are aliases.
   It needs `$CLAUDE_CODE_SESSION_ID` and the hook's session state.
+- `bert-ask "<question>" [--wait DUR] [--thread <id>] [--node <id>] [--ref <url>]...`
+  and `bert-ask --fetch <question id> [--wait DUR]`: see **Asking Bert**.
 - `bert-note "text"`: a note from the shell, no session.
 - `bert-ws show | name "<text>" | list`.
 - `bert-daemon [--once] [--share DIR] [--token-file FILE]`.
 - `bert-helpers-help`: one line per tool (from the kit).
+
+## Asking Bert
+
+`bert-ask` is the one path where something comes back
+(sanekits/bert-architecture#35; contract: bert-pipe `docs/mailbox-v1.md`,
+Answers).
+
+1. It queues a `question` line with `want: answer` and its own `id` (the
+   question id) in the session's outbox, like `bert-report`. The node's
+   delivery agent takes it to the hub; the daemon forwards `want`.
+2. The hub answers into the **node's** mailbox (the envelope's `from`):
+   `kind: answer`, `re: <question id>`, `text`, and `thread` when there
+   is one.
+3. `bert-ask` polls that mailbox with the node's `read-token`. It checks
+   the pipe's watermark (`/v1/chat/poll/<node>`, one KV read) every 15
+   s, and lists the mailbox when the watermark moves and at least every
+   2 minutes, because KV reads are eventually consistent. Every message
+   is stored before it's acked. Answers go to `answers/<re>.json`,
+   whichever session asked, so concurrent askers on one node share the
+   mailbox safely. Anything else (another kind, a bad `re`, a second
+   answer) goes to `unexpected.jsonl` and is reported, never acted on.
+4. Exit 0 prints the answer on stdout. Exit 3 means the `--wait` bound
+   (default 30m) passed: it prints the question id, and `bert-ask
+   --fetch <id>` collects the answer later, from the local store or the
+   mailbox. Exit 1 is a failure: no read key, a refused key, no session.
+   A pipe outage is waited out until the deadline.
+
+The SessionStart text tells the session to run it in the background,
+because a Claude Code tool call is capped at 10 minutes, and to relay
+the answer when it's notified.
+
+**Read key.** Every node that asks needs one, made where it's used,
+like the post key:
+
+```sh
+bert-pipe/clients/pipe-key.py new <node identity> --scope read \
+    --out ~/.local/etc/bert-helpers/read-token --label "<what>: bert-ask"
+```
+
+Without it, `bert-ask` fails before it asks.
 
 ## Outbox line format
 
 One JSON object per line: `kind` and `text`, plus optional `id` (the
 pipe's message-id rule), `thread`, `user`, `sent`, and the walk-in
 fields `identity` (`agent.ws.*`), `session`, `ws` (an object, at most
-4 KB), `node` (a `t-`/`k-` registry id) and `refs` (at most 10). The
+4 KB), `node` (a `t-`/`k-` registry id), `refs` (at most 10) and `want`
+(`answer`, on a `question` only; `bert-ask` sets it). The
 daemon validates each field, forwards it in the envelope, and moves
 malformed lines to `rejected.jsonl`.
 
