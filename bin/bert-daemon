@@ -26,6 +26,10 @@ Modes:
                               ~/.local/share/bert-helpers (a courier
                               draining another box's share)
   --token-file FILE           the post key to sign with
+  bert-daemon --check-version after bert-helpers-update: one line if a
+                              resident daemon here still runs an older
+                              version (and how to restart it); else
+                              nothing. Stops nothing.
 
 Layout (installed by the bert-helpers kit in Stabledog/local.bin):
   binary: <checkout>/bin/bert-daemon, on PATH as bert-daemon
@@ -632,22 +636,81 @@ class Daemon:
         return 1 if self.run_failed else 0
 
 
-def acquire_lock():
-    """Single instance per node. Returns the lock file or exits."""
+def acquire_lock(mode):
+    """Single instance per node. Returns the lock file or exits.
+    Holds daemon.lock and writes one JSON line into it: pid, the kit
+    version this process loaded, and mode (resident|once), which
+    `--check-version` reads. Opened without truncating, so a second
+    instance that loses the race leaves the holder's record intact."""
     os.makedirs(KIT_SHARE, exist_ok=True)
     path = os.path.join(KIT_SHARE, "daemon.lock")
     try:
-        lockf = open(path, "w")
+        lockf = open(path, "a+")
+        lockf.seek(0)
         if fcntl is not None:
             fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
         else:  # Windows: msvcrt locking on the first byte
             msvcrt.locking(lockf.fileno(), msvcrt.LK_NBLCK, 1)
-        lockf.write(str(os.getpid()))
-        lockf.flush()
-        return lockf
     except (BlockingIOError, OSError):
         print("bert-daemon: another instance is running", file=sys.stderr)
         sys.exit(0)
+    lockf.seek(0)
+    lockf.truncate()
+    lockf.write(json.dumps({"pid": os.getpid(), "version": kit_version(),
+                            "mode": mode}) + "\n")
+    lockf.flush()
+    return lockf
+
+
+def lock_is_held(path):
+    """True if another process holds daemon.lock."""
+    if not os.path.exists(path):
+        return False
+    f = open(path, "a")
+    try:
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_UN)
+        else:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        return False
+    except OSError:
+        return True
+    finally:
+        f.close()
+
+
+def check_version():
+    """--check-version (bert-helpers#23): after an update, one line if a
+    resident bert-daemon for this login is still running code older than
+    the clone. Prints nothing if none runs or it's current. Never stops
+    it: the daemon may be mid-drain, and updating restarts nothing."""
+    cfg = load_node_json()
+    if cfg.get("transport", "resident") != "resident":
+        return 0  # scheduled/courier: every run is a fresh process
+    path = os.path.join(KIT_SHARE, "daemon.lock")
+    if not lock_is_held(path):
+        return 0
+    want = kit_version()
+    with open(path) as f:
+        raw = f.read().strip()
+    if re.fullmatch(r"\d+", raw):
+        # Written by a daemon from before 0.3.2: pid only, no version.
+        pid, have = raw, "a version from before 0.3.2"
+    else:
+        try:
+            rec = json.loads(raw)
+            pid, have, mode = rec["pid"], rec["version"], rec["mode"]
+        except (ValueError, TypeError, KeyError) as e:
+            print("bert-daemon: %s is held but unreadable (%s: %r)"
+                  % (path, e, raw[:80]), file=sys.stderr)
+            return 1
+        if mode != "resident" or have == want:
+            return 0
+    print("bert-daemon is still running %s; it switches to %s on its next "
+          "start: kill %s, then open a Claude Code session" % (have, want, pid))
+    return 0
 
 
 def main():
@@ -657,17 +720,20 @@ def main():
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--share")
     ap.add_argument("--token-file")
+    ap.add_argument("--check-version", action="store_true")
     a = ap.parse_args()
     if a.help:
         print(__doc__.strip())
         return 0
+    if a.check_version:
+        return check_version()
     if a.share:
         if not os.path.isdir(a.share):
             print("bert-daemon: --share %s is not a directory" % a.share, file=sys.stderr)
             return 1
         KIT_SHARE = os.path.abspath(a.share)
     log_setup()
-    lockf = acquire_lock()  # noqa: F841 -- held for process lifetime
+    lockf = acquire_lock("once" if a.once else "resident")  # noqa: F841 -- held for process lifetime
 
     def _stop(signum, frame):
         stop_event.set()

@@ -98,6 +98,10 @@ Stage 1 sets up the kit's dependencies (`dotkit`, `python-setup`),
 clones this repo to `~/workarea/bert-helpers` if it isn't there, and
 links the tools onto PATH. It never moves an existing clone:
 `bert-helpers-update` fast-forwards it, on purpose, when you deploy.
+It restarts nothing. If a resident `bert-daemon` is still running an
+older version, it ends with one line from `bert-daemon --check-version`
+naming the restart (the daemon records its pid, version and mode in
+`daemon.lock`).
 
 Stage 2 is per machine. It records identity/transport in `node.json`,
 links the claude.d drop-in, and runs `bert-register-if-needed`. That
