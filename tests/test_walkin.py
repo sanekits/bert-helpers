@@ -304,10 +304,10 @@ class Walkin(unittest.TestCase):
         for _ in range(100):
             try:
                 with open(lock) as f:
-                    pid = f.read().strip()
-                if pid:
-                    return int(pid)
-            except FileNotFoundError:
+                    rec = f.read().strip()
+                if rec:
+                    return json.loads(rec)["pid"]
+            except (FileNotFoundError, ValueError):  # not written yet
                 pass
             time.sleep(0.1)
         self.fail("no bert-daemon took %s" % lock)
