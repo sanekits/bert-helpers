@@ -14,7 +14,6 @@ Each step is skipped when already done:
 
 import json
 import os
-import subprocess
 import sys
 
 sys.dont_write_bytecode = True
@@ -110,19 +109,6 @@ def write_command():
     return "command: wrote /bert-ws-rename"
 
 
-def ensure_daemon(cfg):
-    if bw.transport(cfg) != "resident":
-        return "daemon: not needed (transport %s)" % bw.transport(cfg)
-    if bw.lock_is_held(os.path.join(bw.KIT_SHARE, "daemon.lock")):
-        return "daemon: running"
-    os.makedirs(bw.KIT_SHARE, exist_ok=True)
-    # The interpreter running this (python3 by name, from the shim).
-    subprocess.Popen([sys.executable, bw.tool_path("bert-daemon")], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-    return "daemon: started"
-
-
 def set_node(ident, transport):
     """bert-node-setup: record identity/transport in node.json, other keys
     kept. A missing node.json starts from etc/node.json.template; an
@@ -171,7 +157,7 @@ def main():
     try:
         cfg = bw.load_node()
         bw.node_identity(cfg)
-        msgs = [merge_settings(), write_command(), ensure_daemon(cfg)]
+        msgs = [merge_settings(), write_command(), bw.ensure_daemon(cfg)]
     except (bw.Fail, OSError) as e:
         sys.stderr.write("!!! bert: not working in this session (claude starts anyway) !!!\n"
                          "bert-register-if-needed: %s\n" % e)

@@ -62,6 +62,7 @@ def run(hook):
     cfg = bw.load_node()
     node = bw.node_identity(cfg)
     bw.check_delivery_configured(cfg)
+    bw.ensure_daemon(cfg)
     st = bw.read_session(sid)
     created = False
     if st is None:
