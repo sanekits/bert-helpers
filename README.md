@@ -67,7 +67,7 @@ Every environment needs something that drains its outbox to the pipe
 
 | transport | who drains | key lives | liveness |
 |---|---|---|---|
-| `resident` | `bert-daemon` running here (started by `bert-register-if-needed`) | here | `daemon.lock` held |
+| `resident` | `bert-daemon` running here, started by the SessionStart hook (`bert-provision`) and by `bert-register-if-needed` when its lock isn't held | here | `daemon.lock` held |
 | `scheduled` | a scheduler runs `bert-daemon --once` here every minute | here | `courier.json` `last_ok` < 3 min |
 | `courier` | another box runs `bert-daemon --once --share <this share> --token-file <its key>` | the courier | `courier.json` `last_ok` < 3 min |
 
@@ -76,6 +76,8 @@ Every environment needs something that drains its outbox to the pipe
 | hive WSL distro (Stablebeast) | `agent.stablebeast.hive` | scheduled | `bert-walkin-hive.timer` (sanekits/stablebeast-hive `units/`) | built |
 | Stablebeast Windows (Git Bash) | `agent.stablebeast.host` | courier | `bert-walkin-host.timer` in the hive, share `/mnt/c/Users/lesma/.local/share/bert-helpers` | built; Windows-side install outstanding |
 | Coder workspace | `agent.stablebeast.<workspace>` | resident | `bert-daemon` started by the claude.d runner (#11 sec. 4.4) | not built |
+| Les's WSL login (Stablebeast, distro `Ubuntu-24.04`, user `lesma`) | `agent.stablebeast.lesma` | resident | `bert-daemon`, started by the SessionStart hook | building: stage 1 done; key made in place, enrolled by sanekits/bert-pipe#16; stage 2 after land + sync |
+| Mac (phishfart, Les's login) | `agent.phishfart.les` | resident | `bert-daemon`, started by the SessionStart hook | building: everything runs on the Mac (below) |
 | Jenny (hive, native) | `agent.stablebeast.jenny` | resident | `jenny-uplink.service` | live (not a walk-in environment: her outbox only) |
 
 ## Install
@@ -107,6 +109,36 @@ bert-pipe/clients/pipe-key.py new <identity> --scope post \
     --out ~/.local/etc/bert-helpers/token --label "<what>"
 # PR the printed keyring.tsv line to bert-pipe; after landing: pipe-key.py sync
 ```
+
+### Les's logins: WSL (`lesma`) and the Mac
+
+Both are `resident`. The daemon needs no unit, timer or launchd job. The
+SessionStart hook starts it whenever its lock isn't held, so the first
+session after a reboot or a WSL shutdown brings it back. Order matters.
+A daemon that signs in with an unenrolled key gets a 401 and backs off
+for an hour, so stage 2 runs **after** the key is synced.
+
+1. Stage 1: `setup.sh bert-helpers` (needs `dotkit`, `python-setup`,
+   `dotclaude`).
+2. Make the key in place. It never leaves the machine; only the
+   keyring line does:
+
+   ```sh
+   gh api repos/sanekits/bert-pipe/contents/clients/pipe-key.py \
+       -H 'Accept: application/vnd.github.raw' > /tmp/pipe-key.py
+   (umask 077; mkdir -p ~/.local/etc/bert-helpers)
+   python3 -I /tmp/pipe-key.py new <identity> --scope post \
+       --out ~/.local/etc/bert-helpers/token --label "<what>"
+   ```
+
+3. PR the printed line to bert-pipe `keyring.tsv`, land it, then run
+   `pipe-key.py sync`.
+4. Stage 2, in an interactive shell: `bert-node-setup --identity
+   <identity> --transport resident`.
+5. Prove it with the #18 G6 test. Start `claude` there; the first reply
+   shows the spoke text. Say "tell Bert X"; it runs `bert-report
+   question "X"`, and within about 2 minutes the report reaches the hub
+   with origin `<identity>`.
 
 ## Tools
 

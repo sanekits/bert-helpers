@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import socket
+import sys
 import subprocess
 import time
 import uuid
@@ -123,6 +124,24 @@ def lock_is_held(path):
 def tool_path(name):
     """Absolute path of a kit tool (sec. 5: rendered as full paths)."""
     return os.path.join(KIT_BIN, name)
+
+
+def ensure_daemon(cfg):
+    """transport=resident: start bert-daemon unless its lock is held.
+    Called by bert-register-if-needed and by the SessionStart hook
+    (bert-provision), so every session restarts a daemon that died with
+    a reboot or a WSL shutdown. Other transports: nothing to do."""
+    if transport(cfg) != "resident":
+        return "daemon: not needed (transport %s)" % transport(cfg)
+    if lock_is_held(os.path.join(KIT_SHARE, "daemon.lock")):
+        return "daemon: running"
+    os.makedirs(KIT_SHARE, exist_ok=True)
+    # The interpreter running this (python3 by name, from the shim).
+    # Its own session, so it outlives the hook and the claude session.
+    subprocess.Popen([sys.executable, tool_path("bert-daemon")], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return "daemon: started"
 
 
 # ---------------------------------------------------------- node config

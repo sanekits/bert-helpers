@@ -287,12 +287,54 @@ class Walkin(unittest.TestCase):
         rc, _, err = self.tool("bert-report", "status", "x")
         self.assertEqual((rc, err), (0, ""))
 
-    def test_resident_without_daemon_warns(self):
+    def wait_daemon_pid(self):
+        """pid from a held daemon.lock, waiting up to 10s; else fail."""
+        lock = os.path.join(self.share, "daemon.lock")
+        for _ in range(100):
+            try:
+                with open(lock) as f:
+                    pid = f.read().strip()
+                if pid:
+                    return int(pid)
+            except FileNotFoundError:
+                pass
+            time.sleep(0.1)
+        self.fail("no bert-daemon took %s" % lock)
+
+    def stop_daemon(self, pid):
+        os.kill(pid, 15)
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, 9)
+
+    def test_hook_starts_resident_daemon(self):
+        # bert-helpers#13: the SessionStart hook, not only the claude.d
+        # runner, restarts a resident daemon (WSL login, Mac).
         self.node_json({"identity": NODE, "transport": "resident"})
-        self.hook()
-        rc, _, err = self.tool("bert-report", "status", "x")
+        rc, _, err = self.hook()
+        self.assertEqual(rc, 0, err)
+        pid = self.wait_daemon_pid()
+        try:
+            rc, _, err = self.tool("bert-report", "status", "x")
+            self.assertEqual((rc, err), (0, ""))
+            rc, _, err = self.hook(source="resume")   # held lock: no second daemon
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(self.wait_daemon_pid(), pid)
+        finally:
+            self.stop_daemon(pid)
+        rc, _, err = self.tool("bert-report", "status", "y")
         self.assertEqual(rc, 0)
         self.assertIn("bert-daemon is not running here", err)
+
+    def test_hook_starts_no_daemon_when_scheduled(self):
+        rc, _, err = self.hook()
+        self.assertEqual(rc, 0, err)
+        time.sleep(0.5)
+        self.assertFalse(os.path.exists(os.path.join(self.share, "daemon.lock")))
 
     # -- bert-ws (sec. 1.4) --------------------------------------------
 
