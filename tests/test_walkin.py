@@ -7,6 +7,7 @@ fake on 127.0.0.1.
 """
 
 import http.server
+import importlib.machinery
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -417,6 +419,75 @@ class Walkin(unittest.TestCase):
         rc, err = self.daemon_once()
         self.assertEqual(rc, 0, err)
         self.assertEqual(Pipe.posts[-1][1]["id"], queued["id"])  # writer's id kept
+
+    def test_once_refused_key_logs_once_across_runs(self):
+        # bert-helpers#21: a key used before Bert's sync is the normal case.
+        # Each run retries; only the first refusal is logged.
+        self.hook()
+        self.tool("bert-report", "status", "x")
+        Pipe.status = 401
+        rc, err = self.daemon_once()
+        self.assertEqual(rc, 1)
+        self.assertIn("key rejected", err)
+        self.assertTrue(self.courier()["key_refused"])
+        Pipe.posts = []
+        rc, err = self.daemon_once()
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(Pipe.posts), 1)  # tried again, no wait
+        self.assertNotIn("key rejected", err)
+        Pipe.status = 201
+        rc, err = self.daemon_once()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("key accepted again", err)
+        self.assertFalse(self.courier()["key_refused"])
+        self.assertEqual(self.outbox(), [])
+
+    def test_resident_retries_refused_key_each_cycle(self):
+        # bert-helpers#21: no hour's wait. Refused on cycles 1-2, synced
+        # before cycle 3: cycle 3 signs in and delivers.
+        self.hook()  # scheduled: the hook doesn't start a daemon of its own
+        self.tool("bert-report", "status", "x")
+        (queued,) = self.outbox()
+        self.node_json({"identity": NODE, "transport": "resident"})
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self.home
+        try:
+            loader = importlib.machinery.SourceFileLoader(
+                "bert_daemon_%d" % id(self), os.path.join(BIN, "bert-daemon"))
+            mod = types.ModuleType(loader.name)
+            mod.__file__ = loader.path
+            loader.exec_module(mod)
+        finally:
+            if old_home is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old_home
+        cycles = []
+
+        class Stop:
+            def is_set(self):
+                return len(cycles) >= 3
+
+            def wait(self, secs):
+                if secs != mod.DRAIN_INTERVAL:
+                    return False  # drain's claim settle, not a cycle end
+                cycles.append(len(Pipe.posts))
+                if len(cycles) == 2:
+                    Pipe.status = 201  # Bert synced
+
+        self_ = self
+        mod.stop_event = Stop()
+        Pipe.status = 403
+        d = mod.Daemon()
+        with self.assertLogs("bert-daemon", "INFO") as logs:
+            d.run()
+        # one refused sign-in per cycle (no drain after it), then
+        # sign-in + delivery
+        self.assertEqual(cycles, [1, 2, 4])
+        self.assertEqual(Pipe.posts[-1][1]["id"], queued["id"])
+        rejected = [m for m in logs.output if "key rejected" in m]
+        self.assertEqual(len(rejected), 1, logs.output)
+        self.assertTrue(any("key accepted again" in m for m in logs.output))
 
     def test_once_rejects_forged_identity(self):
         out = os.path.join(self.share, "outbox")

@@ -74,8 +74,14 @@ class Enrol(unittest.TestCase):
         self.assertEqual([f[1] for f in ls], ["post", "read"])
         self.check_line(ls[0], "post", os.path.join(self.etc, "token"))
         self.check_line(ls[1], "read", os.path.join(self.etc, "read-token"))
-        self.assertIn("Send Bert these keyring lines", out)
         self.assertNotIn("<", out)  # no placeholder for the reader to fill in
+        # bert-helpers#21: one plain closing line, the next action, which
+        # key each line is, and no warning about a wait
+        self.assertEqual(out.splitlines()[-1],
+                         "Next: send these lines to Bert. They are bert-report's "
+                         "post key and bert-ask's read key; they work once he "
+                         "has synced them.")
+        self.assertNotIn("hour", out)
 
     def test_identity_is_the_hooks(self):
         # no identity in node.json: the derived one, as the hook derives it
@@ -92,6 +98,9 @@ class Enrol(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual([f[1] for f in self.lines(out)], ["read"])
         self.assertIn("post key: already at", out)
+        self.assertEqual(out.splitlines()[-1],
+                         "Next: send this line to Bert. It is bert-ask's read "
+                         "key; it works once he has synced it.")
         with open(os.path.join(self.etc, "token")) as f:
             self.assertEqual(f.read(), "bpk1_already\n")
         # and again: nothing left to make

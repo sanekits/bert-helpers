@@ -14,9 +14,7 @@ It makes each key the node lacks, in ~/.local/etc/bert-helpers/:
 Each key is made here and never leaves this machine (mode 0600; an
 existing key is never overwritten). Only its keyring.tsv line, a hash,
 is printed. Send those lines to Bert: he adds them to bert-pipe's
-keyring.tsv and syncs. Start Claude Code after he confirms; a key used
-before the sync is refused, and bert-daemon then waits an hour before
-trying again.
+keyring.tsv and syncs. Each key works once he has synced its line.
 
 Exit codes: 0 keys made, or none missing; 1 failure (reason on stderr).
 """
@@ -42,6 +40,18 @@ def present(path):
         return False
     raise bw.Fail("%s exists but is empty; remove it and run bert-enrol again"
                   % path)
+
+
+KEY = {"post": "bert-report's post key", "read": "bert-ask's read key"}
+
+
+def next_line(scopes):
+    """The one closing line: the next action, and which key is which."""
+    if len(scopes) == 1:
+        return ("Next: send this line to Bert. It is %s; it works once he "
+                "has synced it." % KEY[scopes[0]])
+    return ("Next: send these lines to Bert. They are %s; they work once "
+            "he has synced them." % " and ".join(KEY[s] for s in scopes))
 
 
 def main(argv):
@@ -77,15 +87,9 @@ def main(argv):
     if not made:
         out.append("Nothing to enrol.")
     else:
-        out += ["",
-                "Send Bert these keyring lines (hashes only; the keys stay here):",
-                ""]
+        out += ["", "Keyring lines (hashes only; the keys stay here):", ""]
         out += [line for _, _, line in made]
-        out += ["",
-                "He adds them to bert-pipe keyring.tsv and syncs. Start Claude "
-                "Code after he confirms:",
-                "a key used before the sync is refused, and bert-daemon then "
-                "waits an hour."]
+        out += ["", next_line([scope for scope, _, _ in made])]
     sys.stdout.write("\n".join(out) + "\n")
     return 0
 

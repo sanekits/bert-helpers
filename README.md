@@ -129,9 +129,9 @@ bert-enrol`. The full reason is in `~/.local/share/bert-helpers/hook.log`.
 
 Both are `resident`. The daemon needs no unit, timer or launchd job. The
 SessionStart hook starts it whenever its lock isn't held, so the first
-session after a reboot or a WSL shutdown brings it back. Order matters.
-A daemon that signs in with an unenrolled key gets a 401 and backs off
-for an hour, so don't start `claude` between `bert-enrol` and the sync.
+session after a reboot or a WSL shutdown brings it back. A daemon whose
+key isn't synced yet gets a 401, logs it once, and tries again each
+30-second cycle, so it starts delivering as soon as Bert has synced.
 (Before `bert-enrol` there is no key, and the daemon stage 2 starts
 exits at once, so stage 2 can go first.)
 
