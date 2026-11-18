@@ -67,7 +67,6 @@ HUB_MAILBOX = "agent.bert.hub"
 DEFAULT_PIPE_URL = "https://bert-pipe.les-matheson.workers.dev"
 DRAIN_INTERVAL = 30          # seconds between outbox scans
 POST_TIMEOUT = 15            # seconds per HTTP request
-AUTH_FAIL_RETRY_AFTER = 3600  # 401 -> back off an hour, a human fixes it
 LOG_MAX_BYTES = 1 << 20
 DRAINING = ".draining"       # suffix of an outbox file the daemon has claimed
 CLAIM_SETTLE = 1.0           # seconds to let in-flight appends land after a claim
@@ -254,7 +253,7 @@ class Daemon:
         self.rejected_path = os.path.join(KIT_SHARE, "rejected.jsonl")
         self.state = self._load_state()
         self.signed_in = False
-        self.auth_failed_until = 0
+        self.refused = False  # last answer was 401/403; logged once
         self.net_backoff_until = 0
         self.failures = 0
         os.makedirs(self.outbox, exist_ok=True)
@@ -324,21 +323,35 @@ class Daemon:
             self.run_failed = True
             return False
         if status in (401, 403):
-            log.error("%s %s: key rejected (not enrolled, revoked, or wrong "
-                      "identity for it)", event, status)
-            self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
+            self._refused(event, status)
             self.run_failed = True
             return False
         if 200 <= status < 300:
             self.failures = 0
+            self._accepted()
             log.info("%s as %s", event, self.identity)
             return True
         log.warning("%s status %s", event, status)
         self.run_failed = True
         return False
 
+    def _refused(self, what, status):
+        """A 401/403. Bert syncs keyring lines after the key is made, so a
+        key refused now may be accepted next cycle: no wait beyond the
+        normal cycle, and one log line per refusal spell, not per cycle."""
+        if not self.refused:
+            log.error("%s %s: key rejected (not enrolled yet, revoked, or "
+                      "wrong identity for it); retrying each cycle",
+                      what, status)
+        self.refused = True
+
+    def _accepted(self):
+        if self.refused:
+            log.info("key accepted again")
+        self.refused = False
+
     def sign_in(self):
-        if self.signed_in or time.time() < self.auth_failed_until:
+        if self.signed_in:
             return
         if self._event("signed-in"):
             self.signed_in = True
@@ -443,8 +456,7 @@ class Daemon:
                 entry = {"id": obj.get("id") or uuid.uuid4().hex}
                 self.state[key] = entry
                 self._save_state()
-            if time.time() < self.auth_failed_until \
-                    or time.time() < self.net_backoff_until:
+            if time.time() < self.net_backoff_until:
                 kept.append(line)
                 continue
             envelope = {
@@ -466,8 +478,7 @@ class Daemon:
                 kept.append(line)
                 break  # back off; retry next cycle with same id
             if status in (401, 403):
-                log.error("drain %s: key rejected, retry in 1h", status)
-                self.auth_failed_until = time.time() + AUTH_FAIL_RETRY_AFTER
+                self._refused("drain", status)
                 self.run_failed = True
                 kept.append(line)
                 break
@@ -479,6 +490,7 @@ class Daemon:
                 break
             if 200 <= status < 300:
                 self.failures = 0
+                self._accepted()
                 self.drained += 1
                 self.state.pop(key, None)
                 changed = True
@@ -562,7 +574,8 @@ class Daemon:
         while not stop_event.is_set():
             rotate_log()
             self.sign_in()
-            self.drain()
+            if self.signed_in or not self.refused:
+                self.drain()  # not straight after a refused sign-in
             self.prune_sessions()
             stop_event.wait(DRAIN_INTERVAL)
         self._save_state()
@@ -582,6 +595,7 @@ class Daemon:
         Returns the exit code: 1 if anything failed against the pipe."""
         rotate_log()
         cj = self._load_courier()
+        self.refused = bool(cj.get("key_refused"))  # log once across runs
         now = time.time()
         if cj.get("signed_in_version") != self.version:
             if self._event("signed-in"):
@@ -597,7 +611,8 @@ class Daemon:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         cj.update({"identity": self.identity, "version": self.version,
                    "last_run": stamp, "drained": self.drained,
-                   "rejected": self.rejected})
+                   "rejected": self.rejected,
+                   "key_refused": self.refused})
         if not self.run_failed:
             cj["last_ok"] = stamp
         else:
