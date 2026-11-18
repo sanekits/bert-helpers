@@ -46,6 +46,7 @@ REF_RE = re.compile(r"^(https://github\.com/\S{1,280}|[\w.-]{1,100}/[\w.-]{1,100
 REFS_MAX = 10
 NAME_MAX = 64
 KINDS = ("status", "alert", "result", "question")
+WANTS = ("answer",)    # a question's `want` (bert-ask; bert-pipe docs/mailbox-v1.md Answers)
 TRANSPORTS = ("resident", "scheduled", "courier")
 COURIER_STALE = 180    # seconds: older last_ok means "not delivering" (sec. 3.3 step 4)
 LOCK_TIMEOUT = 1.0     # sec. 1.2: names-file writes take flock with a 1s timeout
@@ -256,6 +257,36 @@ def delivery_warning(cfg):
     return ("queued; the %s hasn't drained since %s"
             % ("courier" if t == "courier" else "delivery timer",
                last_ok or "it was installed"))
+
+
+def pipe_url(cfg):
+    """node.json `pipe_url` (the template seeds it), or Fail."""
+    url = cfg.get("pipe_url")
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        raise Fail("%s has no pipe_url (re-run bert-node-setup)"
+                   % os.path.join(KIT_ETC, "node.json"))
+    return url.rstrip("/")
+
+
+def read_key(node_ident):
+    """The node's enrolled `read` key (KIT_ETC/read-token), or Fail.
+
+    Separate from the post key on purpose: a courier node's post key
+    lives on the courier, but whoever asks reads its own answers."""
+    path = os.path.join(KIT_ETC, "read-token")
+    try:
+        with open(path) as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        key = ""
+    except OSError as e:
+        raise Fail("cannot read %s: %s" % (path, e))
+    if not key:
+        raise Fail("no read key at %s, so answers can't be collected here. "
+                   "Make one: bert-pipe clients/pipe-key.py new %s --scope read "
+                   "--out %s, then PR its keyring.tsv line to bert-pipe"
+                   % (path, node_ident, path))
+    return key
 
 
 # ----------------------------------------------------------- workspaces
@@ -510,10 +541,15 @@ def queue(cfg, obj, stem):
     return path
 
 
-def report_line(state, node_ident, kind, text, thread=None, node=None, refs=None):
-    """The outbox line for one session report (sec. 3.3 step 3)."""
+def report_line(state, node_ident, kind, text, thread=None, node=None, refs=None,
+                want=None):
+    """The outbox line for one session report (sec. 3.3 step 3).
+    want="answer" (bert-ask only) asks the hub to answer a question."""
     if kind not in KINDS:
         raise Fail("kind must be one of %s" % "|".join(KINDS))
+    if want is not None and (want not in WANTS or kind != "question"):
+        raise Fail("want=%r is only for a question (one of %s)"
+                   % (want, "|".join(WANTS)))
     if thread is not None and not THREAD_RE.match(thread):
         raise Fail("bad thread id %r (want t-YYYYMMDD-slug)" % thread)
     if node is not None and not NODE_RE.match(node):
@@ -537,4 +573,6 @@ def report_line(state, node_ident, kind, text, thread=None, node=None, refs=None
         line["node"] = node
     if refs:
         line["refs"] = refs
+    if want:
+        line["want"] = want
     return line

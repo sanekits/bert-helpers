@@ -97,7 +97,9 @@ REF_RE = re.compile(r"^(https://github\.com/\S{1,280}|[\w.-]{1,100}/[\w.-]{1,100
 WS_MAX_BYTES = 4096
 SESSION_KEEP_DAYS = 30
 HEARTBEAT_EVERY = 3600       # --once: a heartbeat at most hourly (hub last_seen)
-FORWARD = ("thread", "user", "identity", "session", "ws", "sent", "node", "refs")
+FORWARD = ("thread", "user", "identity", "session", "ws", "sent", "node", "refs",
+           "want")
+WANTS = ("answer",)          # a question's want (bert-ask)
 
 stop_event = threading.Event()
 log = logging.getLogger("bert-daemon")
@@ -523,6 +525,9 @@ class Daemon:
                                   and all(isinstance(r, str) and REF_RE.match(r)
                                           for r in obj["refs"])):
             return "bad refs"
+        if "want" in obj and not (obj["want"] in WANTS
+                                  and obj.get("kind") == "question"):
+            return "bad want"
         return None
 
     def _reject(self, line, reason):
