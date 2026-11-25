@@ -1,4 +1,4 @@
-"""bert_codex — register the bert walk-in with Codex (bert-helpers#25).
+"""bert_codex — register the bert walk-in with Codex (bert-helpers#26).
 
 Run by the bert-helpers kit's `bert-codex-setup` (Stabledog/local.bin),
 once per machine and again after a change. Idempotent.

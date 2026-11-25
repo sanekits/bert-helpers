@@ -78,7 +78,7 @@ TRANSPORTS = ("resident", "scheduled", "courier")
 # node.json `host`: the AI tool whose sessions walk in on this node, and
 # the variable its shell tool sets to the session id the SessionStart
 # hook was given (Codex: CODEX_THREAD_ID == the hook's session_id,
-# checked against codex-cli 0.171 on Stablebeast, bert-helpers#25).
+# checked against codex-cli 0.171 on Stablebeast, bert-helpers#26).
 HOSTS = {"claude-code": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
 HOST_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
 COURIER_STALE = 180    # seconds: older last_ok means "not delivering" (sec. 3.3 step 4)

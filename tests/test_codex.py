@@ -1,4 +1,4 @@
-"""Codex walk-in (bert-helpers#25): kit profile, host codex, bert_codex.
+"""Codex walk-in (bert-helpers#26): kit profile, host codex, bert_codex.
 
   python3 -m unittest discover -s tests
 

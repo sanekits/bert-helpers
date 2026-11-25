@@ -77,7 +77,7 @@ def duties():
 
 
 def awareness_codex(st, name, created):
-    """Codex (bert-helpers#25): tools by name, because the sandbox rule
+    """Codex (bert-helpers#26): tools by name, because the sandbox rule
     bert-codex-setup installs matches the command's first word; no
     background commands, so bert-ask is polled through its exec session."""
     wid = st["ws"].get("sub") or st["ws"]["tree"]
