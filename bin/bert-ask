@@ -310,10 +310,11 @@ def main():
         box = Mailbox(bw.pipe_url(cfg), node_ident, bw.read_key(node_ident))
         prune_answers()
         if text is not None:
-            sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+            sid = bw.session_from_env(cfg)
             if not sid:
-                die("not inside a Claude Code session (bert-ask needs the "
-                    "session the SessionStart hook set up)")
+                die("not inside a %s session (no $%s; bert-ask needs the "
+                    "session the SessionStart hook set up)"
+                    % (bw.HOST_NAMES[bw.host(cfg)], bw.HOSTS[bw.host(cfg)]))
             st = bw.read_session(sid)
             if st is None:
                 die("no session state for %s — did the SessionStart hook run? "

@@ -32,8 +32,34 @@ except ImportError:  # native Windows (Git Bash python)
 HOME = os.path.expanduser("~")
 KIT_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 KIT_BIN = os.path.join(KIT_ROOT, "bin")
-KIT_ETC = os.path.join(HOME, ".local", "etc", "bert-helpers")
-KIT_SHARE = os.path.join(HOME, ".local", "share", "bert-helpers")
+PROFILE_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def kit_dirs(env=None):
+    """(etc, share) for this process's kit profile.
+
+    BERT_HELPERS_PROFILE names a second node that lives in the same login
+    (Codex in the hive distro is agent.stablebeast.codex, while the
+    distro's own walk-ins are agent.stablebeast.hive). Unset: the login's
+    node, ~/.local/{etc,share}/bert-helpers, as always. Set: its own
+    ~/.local/{etc,share}/bert-helpers.<profile>, so the second node has its
+    own node.json, keys, outbox, sessions, answers and daemon. A bad name
+    is a broken install, so this exits loudly instead of guessing."""
+    env = os.environ if env is None else env
+    prof = env.get("BERT_HELPERS_PROFILE", "")
+    base = "bert-helpers"
+    if prof:
+        if not PROFILE_RE.match(prof):
+            sys.stderr.write("bert-helpers: BERT_HELPERS_PROFILE=%r is not a "
+                             "profile name ([a-z][a-z0-9-]*)\n" % prof)
+            sys.exit(1)
+        base = "bert-helpers." + prof
+    return (os.path.join(HOME, ".local", "etc", base),
+            os.path.join(HOME, ".local", "share", base))
+
+
+KIT_ETC, KIT_SHARE = kit_dirs()
+PROFILE = os.environ.get("BERT_HELPERS_PROFILE", "")
 
 # The pipe's IDENT_RE (bert-pipe worker.js).
 IDENT_RE = re.compile(
@@ -49,6 +75,12 @@ NAME_MAX = 64
 KINDS = ("status", "alert", "result", "question")
 WANTS = ("answer",)    # a question's `want` (bert-ask; bert-pipe docs/mailbox-v1.md Answers)
 TRANSPORTS = ("resident", "scheduled", "courier")
+# node.json `host`: the AI tool whose sessions walk in on this node, and
+# the variable its shell tool sets to the session id the SessionStart
+# hook was given (Codex: CODEX_THREAD_ID == the hook's session_id,
+# checked against codex-cli 0.171 on Stablebeast, bert-helpers#25).
+HOSTS = {"claude-code": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
+HOST_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
 COURIER_STALE = 180    # seconds: older last_ok means "not delivering" (sec. 3.3 step 4)
 LOCK_TIMEOUT = 1.0     # sec. 1.2: names-file writes take flock with a 1s timeout
 NAMES_FILE = "bert-names.json"
@@ -173,11 +205,31 @@ def load_node():
     if t not in TRANSPORTS:
         raise Fail("%s: transport %r is not one of %s"
                    % (path, t, "|".join(TRANSPORTS)))
+    h = cfg.get("host", "claude-code")
+    if h not in HOSTS:
+        raise Fail("%s: host %r is not one of %s" % (path, h, "|".join(HOSTS)))
+    if PROFILE:
+        out = os.path.realpath(outbox_dir(cfg))
+        if os.path.commonpath([out, os.path.realpath(KIT_SHARE)]) != os.path.realpath(KIT_SHARE):
+            raise Fail("%s: outbox %s is outside this profile's %s, so another "
+                       "node would deliver it; remove the outbox key"
+                       % (path, cfg.get("outbox"), KIT_SHARE))
     return cfg
 
 
 def transport(cfg):
     return cfg.get("transport", "resident")
+
+
+def host(cfg):
+    return cfg.get("host", "claude-code")
+
+
+def session_from_env(cfg, env=None):
+    """The calling session's id, from the variable node.json `host` names.
+    None when it isn't set (the caller isn't inside such a session)."""
+    env = os.environ if env is None else env
+    return env.get(HOSTS[host(cfg)]) or None
 
 
 def _sanitize(s):
