@@ -93,7 +93,7 @@ Every environment needs something that drains its outbox to the pipe
 | Coder workspace | `agent.stablebeast.<workspace>` | resident | `bert-daemon` started by the claude.d runner (#11 sec. 4.4) | not built |
 | Les's WSL login (Stablebeast, distro `Ubuntu-24.04`, user `lesma`) | `agent.stablebeast.lesma` | resident | `bert-daemon`, started by the SessionStart hook | building: stage 1 done; key made in place, enrolled by sanekits/bert-pipe#16; stage 2 after land + sync |
 | Mac (phishfart, Les's login) | `agent.phishfart.les` | resident | `bert-daemon`, started by the SessionStart hook | building: everything runs on the Mac (below) |
-| Codex desktop app in the hive distro (Stablebeast) | `agent.stablebeast.codex` (profile `codex`) | resident | `bert-daemon`, started by the SessionStart hook | building: bert-helpers#26 + local.bin `bert-codex-setup`; keys in place, enrolled by bert-pipe PR; live proof with Les |
+| Codex desktop app in the hive distro (Stablebeast) | `agent.stablebeast.codex` (profile `codex`) | resident | `bert-daemon`, started by the SessionStart hook | built: bert-helpers#26 + local.bin#15 `bert-codex-setup`; keys made in place, enrolled by bert-pipe#40; live proof with Les |
 | Jenny (hive, native) | `agent.stablebeast.jenny` | resident | `jenny-uplink.service` | live (not a walk-in environment: her outbox only) |
 
 ## Install
