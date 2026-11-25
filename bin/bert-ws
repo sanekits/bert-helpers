@@ -52,7 +52,7 @@ def cmd_name(args):
             "ws": {"tree": ws["tree"], "sub": ws["sub"], "name": ws["name"],
                    "tree_name": ws["tree_name"], "path": ws["path"],
                    "root": ws["root"], "host": node, "repo": ws["repo"]}}
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    sid = bw.session_from_env(cfg) or ""
     if sid and bw.SESSION_RE.match(sid):
         line["session"] = sid
     bw.queue(cfg, line, "manual")

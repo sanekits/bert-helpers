@@ -33,7 +33,7 @@ HELP
 
     [[ "${BERT_IS_DELEGATE:-}" == "1" ]] && return 0
 
-    local kit reason share="${HOME}/.local/share/bert-helpers"
+    local kit reason share="${HOME}/.local/share/bert-helpers${BERT_HELPERS_PROFILE:+.${BERT_HELPERS_PROFILE}}"
     kit="$(cd "$(dirname "$(readlink -f -- "$0")")/.." && pwd)"
     if ! command -v python3 >/dev/null; then
         reason="python3 not on PATH (python-setup kit)"

@@ -37,6 +37,17 @@ installs it (see **Install** below).
   `courier.json`, `hook.log`, `daemon.log`, `rejected.jsonl`, and
   `bert-ask`'s `answers/<question id>.json` (kept 30 days) and
   `unexpected.jsonl`.
+- `lib/bert_codex.py`: registers the walk-in with Codex (run by the
+  kit's `bert-codex-setup`; see **Codex** below).
+- `BERT_HELPERS_PROFILE=<p>`: a second node in the same login, with its
+  own `~/.local/etc/bert-helpers.<p>/` and `~/.local/share/bert-helpers.<p>/`
+  (node.json, keys, outbox, sessions, answers, daemon). Unset: the
+  login's node, the two directories above. Codex in the hive distro is
+  profile `codex`. A profile node's outbox must be in its own share.
+- `node.json` `host`: `claude-code` (the default) or `codex`, the AI tool
+  whose sessions walk in on this node. It decides the SessionStart text
+  and which variable the tools read the session id from
+  (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`).
 - `<git dir>/bert-names.json`: workspace ids and names for this tree
   (sec. 1.2). It's never committed, and every worktree has its own.
 
@@ -82,6 +93,7 @@ Every environment needs something that drains its outbox to the pipe
 | Coder workspace | `agent.stablebeast.<workspace>` | resident | `bert-daemon` started by the claude.d runner (#11 sec. 4.4) | not built |
 | Les's WSL login (Stablebeast, distro `Ubuntu-24.04`, user `lesma`) | `agent.stablebeast.lesma` | resident | `bert-daemon`, started by the SessionStart hook | building: stage 1 done; key made in place, enrolled by sanekits/bert-pipe#16; stage 2 after land + sync |
 | Mac (phishfart, Les's login) | `agent.phishfart.les` | resident | `bert-daemon`, started by the SessionStart hook | building: everything runs on the Mac (below) |
+| Codex desktop app in the hive distro (Stablebeast) | `agent.stablebeast.codex` (profile `codex`) | resident | `bert-daemon`, started by the SessionStart hook | built: bert-helpers#26 + local.bin#15 `bert-codex-setup`; keys made in place, enrolled by bert-pipe#40; live proof with Les |
 | Jenny (hive, native) | `agent.stablebeast.jenny` | resident | `jenny-uplink.service` | live (not a walk-in environment: her outbox only) |
 
 ## Install
@@ -129,6 +141,50 @@ Until then the SessionStart hook says, in one line that fits Claude
 Code's truncated hook display, `bert: unavailable: no post key; run
 bert-enrol`. The full reason is in `~/.local/share/bert-helpers/hook.log`.
 
+### Codex (the desktop app's WSL runtime)
+
+The Codex desktop app on Stablebeast runs its agent in the hive distro,
+as `hive`: `codex app-server` from
+`~/.local/share/codex/desktop-cli/public/current/`, `CODEX_HOME=~/.codex`.
+That login already is `agent.stablebeast.hive`, so Codex gets its own
+node, `agent.stablebeast.codex`, in kit profile `codex`. Its sessions
+report and ask under that name, with their own keys and outbox; they
+don't ride the hive node's timer. Separate keys mean separate grants
+and revocation. They are not isolation: both nodes run as `hive`.
+
+What Codex accepts was read off the installed codex-cli 0.171, not
+assumed from Claude Code (bert-helpers#26 has the probes):
+
+| Need | Codex mechanism |
+|------|-----------------|
+| spoke text at session start | `$CODEX_HOME/hooks.json` SessionStart, Claude Code's shape; `hookSpecificOutput.additionalContext` reaches the model |
+| hook runs at all | trust: config.toml `hooks.state."<key>".trusted_hash` = its hash from the app server's `hooks/list` (a new hook is `untrusted`; an edited one `modified`) |
+| session id in tools | `CODEX_THREAD_ID` in exec_command's env, equal to the hook's `session_id` |
+| outbox write + pipe access from a sandboxed session | `$CODEX_HOME/rules/bert-helpers.rules`: `prefix_rule(pattern=["bert-report"], decision="allow")` etc.; exactly a command starting with that word runs outside the sandbox, a chained one doesn't |
+| profile in tools | config.toml `shell_environment_policy.set.BERT_HELPERS_PROFILE = "codex"`; the hook command sets it itself |
+| bert-ask's long wait | no background commands: exec_command yields a running session that the model polls with write_stdin |
+
+Install, after stage 1, in an interactive shell in the hive distro:
+
+```sh
+bert-codex-setup --identity agent.stablebeast.codex
+BERT_HELPERS_PROFILE=codex bert-enrol    # send Bert the two lines
+```
+
+`bert-codex-setup` writes the profile's `node.json` (`resident`, host
+`codex`), merges the hook into `hooks.json` (never overwriting it),
+writes the rules file (refusing one it didn't write), and then, through
+a private `codex app-server` (Codex's own config writer), sets the
+shell variable and trusts exactly its own hook entry. It ends by
+checking, through `hooks/list`, that the hook is trusted and enabled.
+Re-run it after `bert-helpers-update` moves the clone or after you add
+another SessionStart hook to `hooks.json`: trust is keyed by the
+entry's position and hash.
+
+Prove it with Les: a new Codex thread in a git tree says it is a spoke;
+"tell Bert X" queues in `~/.local/share/bert-helpers.codex/outbox/` and
+reaches the hub from `agent.stablebeast.codex`; "ask Bert X" comes back.
+
 ### Les's logins: WSL (`lesma`) and the Mac
 
 Both are `resident`. The daemon needs no unit, timer or launchd job. The
@@ -154,7 +210,8 @@ exits at once, so stage 2 can go first.)
 
 - `bert-report <kind> "<text>" [--thread <id>] [--node <id>] [--ref <url>]...`:
   the kind is `status|alert|result|question`, and `-k`/`-t` are aliases.
-  It needs `$CLAUDE_CODE_SESSION_ID` and the hook's session state.
+  It needs the session id (`$CLAUDE_CODE_SESSION_ID`, or `$CODEX_THREAD_ID`
+  on a `host: codex` node) and the hook's session state.
 - `bert-ask "<question>" [--wait DUR] [--thread <id>] [--node <id>] [--ref <url>]...`
   and `bert-ask --fetch <question id> [--wait DUR]`: see **Asking Bert**.
 - `bert-note "text"`: a note from the shell, no session.

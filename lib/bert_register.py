@@ -22,6 +22,7 @@ import bert_walkin as bw  # noqa: E402
 
 MATCHER = "startup|resume|clear|compact|fork"
 MARKER = "<!-- written by bert-helpers bert-register-if-needed; do not edit -->"
+TEMPLATE_OUTBOX = "~/.local/share/bert-helpers/outbox"
 WINDOWS = bool(os.environ.get("MSYSTEM")) or sys.platform == "win32"
 
 
@@ -109,7 +110,7 @@ def write_command():
     return "command: wrote /bert-ws-rename"
 
 
-def set_node(ident, transport):
+def set_node(ident, transport, host=None):
     """bert-node-setup: record identity/transport in node.json, other keys
     kept. A missing node.json starts from etc/node.json.template; an
     unparseable one is a failure, never overwritten. A courier node holds
@@ -130,10 +131,16 @@ def set_node(ident, transport):
     if not isinstance(cfg, dict):
         raise bw.Fail("%s is not a JSON object" % path)
     cfg.pop("name", None)  # retired (#11 rev 3 sec. 1.4)
+    if bw.PROFILE and cfg.get("outbox") == TEMPLATE_OUTBOX:
+        # The template names the login node's outbox; a profile node
+        # queues in its own share (KIT_SHARE/outbox, the default).
+        del cfg["outbox"]
     if ident:
         cfg["identity"] = ident
     if transport:
         cfg["transport"] = transport
+    if host:
+        cfg["host"] = host
     bw.write_json_atomic(path, cfg, mode=0o600)
     bw.load_node()  # validates transport
     msgs.append("node.json: %s" % json.dumps(cfg, sort_keys=True))

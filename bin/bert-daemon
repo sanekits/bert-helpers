@@ -36,6 +36,8 @@ Layout (installed by the bert-helpers kit in Stabledog/local.bin):
   config: ~/.local/etc/bert-helpers/ (node.json, token)
   state:  ~/.local/share/bert-helpers/ (outbox/, sessions/, daemon.lock,
           daemon.log, courier.json)
+  BERT_HELPERS_PROFILE=<p> uses ~/.local/{etc,share}/bert-helpers.<p>/
+  instead: a second node in the same login (Codex in the hive distro).
 """
 
 import argparse
@@ -64,8 +66,17 @@ except ImportError:  # Windows
 
 HOME = os.path.expanduser("~")
 KIT_BIN = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-KIT_ETC = os.path.join(HOME, ".local", "etc", "bert-helpers")
-KIT_SHARE = os.path.join(HOME, ".local", "share", "bert-helpers")
+# BERT_HELPERS_PROFILE: a second node in this login, with its own
+# ~/.local/{etc,share}/bert-helpers.<profile>. Mirrors
+# lib/bert_walkin.kit_dirs; a bad name exits loudly.
+_PROFILE = os.environ.get("BERT_HELPERS_PROFILE", "")
+if _PROFILE and not re.match(r"^[a-z][a-z0-9-]{0,31}$", _PROFILE):
+    sys.stderr.write("bert-daemon: BERT_HELPERS_PROFILE=%r is not a profile "
+                     "name ([a-z][a-z0-9-]*)\n" % _PROFILE)
+    sys.exit(1)
+_BASE = "bert-helpers." + _PROFILE if _PROFILE else "bert-helpers"
+KIT_ETC = os.path.join(HOME, ".local", "etc", _BASE)
+KIT_SHARE = os.path.join(HOME, ".local", "share", _BASE)
 
 HUB_MAILBOX = "agent.bert.hub"
 DEFAULT_PIPE_URL = "https://bert-pipe.les-matheson.workers.dev"
