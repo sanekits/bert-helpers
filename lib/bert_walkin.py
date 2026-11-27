@@ -256,12 +256,12 @@ def check_borrow(cfg, path):
         raise Fail("%s: borrow mode is transport courier (the parent's "
                    "courier delivers), got %r" % (path, transport(cfg)))
     etc, share = os.path.join(b, "etc"), os.path.join(b, "share")
-    for d, what in ((etc, "~/.local/etc/bert-helpers, read-only"),
-                    (share, "~/.local/share/bert-helpers, read-write")):
+    for d, what, mode in ((etc, "~/.local/etc/bert-helpers", "read-only"),
+                          (share, "~/.local/share/bert-helpers", "read-write")):
         if not os.path.isdir(d):
             raise Fail("borrowed channel: %s is not a directory; the space's "
-                       "template must mount the parent login's %s there"
-                       % (d, what), short="borrowed channel not mounted: %s" % d)
+                       "template must mount the parent login's %s there (%s)"
+                       % (d, what, mode), short="borrowed channel not mounted: %s" % d)
     pj = os.path.join(etc, "node.json")
     try:
         with open(pj) as f:
