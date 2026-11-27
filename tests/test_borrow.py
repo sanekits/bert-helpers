@@ -6,7 +6,8 @@ enrols nothing and rides its parent login's channel.
 The parent login's kit dirs are plain directories here standing in for
 the template's mounts (<borrow>/etc read-only, <borrow>/share
 read-write). The parent is a courier node, as agent.stablebeast.host is:
-its post key lives on the courier, which drains <borrow>/share.
+its post key lives on the courier, which drains <borrow>/share and
+records the identity it signs as in courier.json.
 """
 
 import json
@@ -53,12 +54,11 @@ class Borrow(unittest.TestCase):
         self.p_share = os.path.join(self.borrow, "share")
         os.makedirs(self.p_etc)
         os.makedirs(self.p_share)
-        self.parent_json({"identity": PARENT, "transport": "courier"})
         with open(os.path.join(self.p_etc, "read-token"), "w") as f:
             f.write("bpk1_read\n")
-        with open(os.path.join(self.p_share, "courier.json"), "w") as f:
-            json.dump({"last_ok": None}, f)
-        self.node_json({"borrow": self.borrow, "space": SPACE, "transport": "courier"})
+        self.courier_json(PARENT)
+        self.node_json({"borrow": self.borrow, "space": SPACE, "identity": PARENT,
+                        "transport": "courier"})
         ta.Pipe.mailbox, ta.Pipe.latest, ta.Pipe.acks, ta.Pipe.posts = {}, None, [], []
         ta.Pipe.gets, ta.Pipe.status, ta.Pipe.hub_answers, ta.Pipe.thread = 0, None, False, None
         ta.Pipe.outbox = os.path.join(self.p_share, "outbox")
@@ -80,9 +80,9 @@ class Borrow(unittest.TestCase):
         with open(os.path.join(self.etc, "node.json"), "w") as f:
             json.dump(dict(cfg, pipe_url=self.url), f)
 
-    def parent_json(self, cfg):
-        with open(os.path.join(self.p_etc, "node.json"), "w") as f:
-            json.dump(dict(cfg, pipe_url=self.url), f)
+    def courier_json(self, ident):
+        with open(os.path.join(self.p_share, "courier.json"), "w") as f:
+            json.dump({"identity": ident, "last_ok": None}, f)
 
     def run_bin(self, name, *args, sid=SID, env=None, stdin=""):
         e = dict(self.env, **(env or {}))
@@ -126,47 +126,39 @@ class Borrow(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("borrowed channel not mounted: %s" % self.p_share, err)
 
-    def test_parent_never_set_up_fails(self):
-        os.remove(os.path.join(self.p_etc, "node.json"))
-        rc, _, err = self.hook()
-        self.assertEqual(rc, 2)
-        self.assertIn("parent login not set up", err)
-
     def test_parent_courier_never_ran_fails(self):
         os.remove(os.path.join(self.p_share, "courier.json"))
         rc, _, err = self.hook()
         self.assertEqual(rc, 2)
         self.assertIn("parent's courier has never run", err)
 
-    def test_resident_parent_refused(self):
-        self.parent_json({"identity": PARENT, "transport": "resident"})
+    def test_courier_signs_as_someone_else(self):
+        self.courier_json("agent.stablebeast.other")
         rc, _, err = self.hook()
         self.assertEqual(rc, 2)
-        log = self.hook_log()
-        self.assertIn("only rides a courier parent", log)
+        self.assertIn("borrowed identity %s != courier's agent.stablebeast.other" % PARENT, err)
 
     def test_space_required(self):
-        self.node_json({"borrow": self.borrow, "transport": "courier"})
+        self.node_json({"borrow": self.borrow, "identity": PARENT, "transport": "courier"})
         rc, _, _ = self.hook()
         self.assertEqual(rc, 2)
         self.assertIn("borrow mode needs space",
                       self.hook_log())
 
     def test_space_without_borrow_refused(self):
-        self.node_json({"identity": PARENT, "space": SPACE, "transport": "courier"})
+        self.node_json({"identity": PARENT, "space": SPACE, "transport": "courier"})  # no borrow
         rc, _, _ = self.hook()
         self.assertEqual(rc, 2)
         self.assertIn("borrow must be an absolute directory",
                       self.hook_log())
 
-    def test_own_identity_or_outbox_refused(self):
-        self.node_json({"borrow": self.borrow, "space": SPACE, "transport": "courier",
-                        "identity": "agent.stablebeast.other"})
+    def test_identity_required_and_own_outbox_refused(self):
+        self.node_json({"borrow": self.borrow, "space": SPACE, "transport": "courier"})
         rc, _, _ = self.hook()
         self.assertEqual(rc, 2)
-        self.assertIn("is not the parent's", self.hook_log())
+        self.assertIn("borrow mode needs identity", self.hook_log())
         self.node_json({"borrow": self.borrow, "space": SPACE, "transport": "courier",
-                        "outbox": "~/x"})
+                        "identity": PARENT, "outbox": "~/x"})
         rc, _, _ = self.hook()
         self.assertEqual(rc, 2)
 
@@ -264,12 +256,12 @@ class Borrow(unittest.TestCase):
             with open(os.path.join(self.etc, k), "w") as f:
                 f.write("bpk1_old\n")
         p = subprocess.run([sys.executable, os.path.join(LIB, "bert_register.py"),
-                            "--set-borrow", self.borrow, "coder:Music-Tools"],
+                            "--set-borrow", self.borrow, "coder:Music-Tools", PARENT],
                            env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(os.path.join(self.etc, "node.json")) as f:
             cfg = json.load(f)
-        self.assertEqual(cfg, {"borrow": self.borrow, "space": SPACE,
+        self.assertEqual(cfg, {"borrow": self.borrow, "space": SPACE, "identity": PARENT,
                                "transport": "courier", "pipe_url": self.url})
         self.assertEqual(os.listdir(self.etc), ["node.json"])
         self.assertIn("borrowing %s's channel" % PARENT, p.stdout)
@@ -277,7 +269,7 @@ class Borrow(unittest.TestCase):
     def test_set_borrow_missing_mount_fails(self):
         shutil.rmtree(self.p_etc)
         p = subprocess.run([sys.executable, os.path.join(LIB, "bert_register.py"),
-                            "--set-borrow", self.borrow, "coder:music-tools"],
+                            "--set-borrow", self.borrow, "coder:music-tools", PARENT],
                            env=self.env, capture_output=True, text=True, timeout=20)
         self.assertEqual(p.returncode, 1)
         self.assertIn("must mount the parent login's ~/.local/etc/bert-helpers", p.stderr)

@@ -232,12 +232,12 @@ def load_node():
 
 
 def check_borrow(cfg, path):
-    """Validate a borrow-mode node.json in place, or Fail.
+    """Validate a borrow-mode node.json, or Fail.
 
     Declared, never inferred: the parent's dirs are used only because
     node.json says so, and anything missing names who has to fix it.
-    The identity is the parent's own (its node.json), so the space and
-    the parent can't drift apart."""
+    `identity` is the parent's; check_delivery_configured holds it to
+    the identity the parent's courier actually signs with."""
     b = cfg.get("borrow")
     if not (isinstance(b, str) and os.path.isabs(b)):
         raise Fail("%s: borrow must be an absolute directory (the parent "
@@ -262,28 +262,10 @@ def check_borrow(cfg, path):
             raise Fail("borrowed channel: %s is not a directory; the space's "
                        "template must mount the parent login's %s there (%s)"
                        % (d, what, mode), short="borrowed channel not mounted: %s" % d)
-    pj = os.path.join(etc, "node.json")
-    try:
-        with open(pj) as f:
-            parent = json.load(f)
-    except FileNotFoundError:
-        raise Fail("borrowed channel: %s missing; the parent login has never "
-                   "run bert-node-setup" % pj,
-                   short="parent login not set up: %s missing" % pj)
-    except ValueError as e:
-        raise Fail("borrowed channel: %s is not valid JSON: %s" % (pj, e))
-    pid = parent.get("identity") if isinstance(parent, dict) else None
-    if not (isinstance(pid, str) and IDENT_RE.match(pid) and pid.startswith("agent.")):
-        raise Fail("borrowed channel: %s has no valid identity, got %r" % (pj, pid))
-    if parent.get("transport", "resident") != "courier":
-        raise Fail("borrowed channel: parent %s is transport %r; borrow mode "
-                   "only rides a courier parent"
-                   % (pid, parent.get("transport", "resident")))
-    if cfg.get("identity") not in (None, pid):
-        raise Fail("%s: identity %r is not the parent's %s; remove it "
-                   "(borrow mode posts as the parent)"
-                   % (path, cfg["identity"], pid))
-    cfg["identity"] = pid
+    ident = cfg.get("identity")
+    if not (isinstance(ident, str) and IDENT_RE.match(ident) and ident.startswith("agent.")):
+        raise Fail("%s: borrow mode needs identity, the parent login's "
+                   "(e.g. agent.stablebeast.host), got %r" % (path, ident))
 
 
 def borrowed(cfg):
@@ -381,6 +363,18 @@ def check_delivery_configured(cfg):
                            short="parent's courier has never run: %s" % cj)
             raise Fail("courier node but %s missing: the courier has never "
                        "run against this share" % cj)
+        if borrowed(cfg):
+            try:
+                with open(cj) as f:
+                    signs = json.load(f).get("identity")
+            except (OSError, ValueError, AttributeError) as e:
+                raise Fail("borrowed channel: cannot read %s: %s" % (cj, e))
+            if signs != cfg["identity"]:
+                raise Fail("borrowed channel: the courier draining %s signs as "
+                           "%r, not this space's %s; fix the space's identity"
+                           % (channel_share(cfg), signs, cfg["identity"]),
+                           short="borrowed identity %s != courier's %s"
+                           % (cfg["identity"], signs))
         return
     tok = os.path.join(KIT_ETC, "token")
     try:
