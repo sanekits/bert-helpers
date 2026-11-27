@@ -90,7 +90,7 @@ Every environment needs something that drains its outbox to the pipe
 |---|---|---|---|---|
 | hive WSL distro (Stablebeast) | `agent.stablebeast.hive` | scheduled | `bert-walkin-hive.timer` (sanekits/stablebeast-hive `units/`) | built |
 | Stablebeast Windows (Git Bash) | `agent.stablebeast.host` | courier | `bert-walkin-host.timer` in the hive, share `/mnt/c/Users/lesma/.local/share/bert-helpers` | built; Windows-side install outstanding |
-| Coder workspace | `agent.stablebeast.<workspace>` | resident | `bert-daemon` started by the claude.d runner (#11 sec. 4.4) | not built |
+| Coder workspace | borrows `agent.stablebeast.host` (space `coder:<workspace>`) | courier (borrow mode) | the parent's `bert-walkin-host.timer`: the space queues into the Windows share | built: bert-helpers#27 + sanekits/coder-templates#8; proof needs the Windows install (read key) |
 | Les's WSL login (Stablebeast, distro `Ubuntu-24.04`, user `lesma`) | `agent.stablebeast.lesma` | resident | `bert-daemon`, started by the SessionStart hook | building: stage 1 done; key made in place, enrolled by sanekits/bert-pipe#16; stage 2 after land + sync |
 | Mac (phishfart, Les's login) | `agent.phishfart.les` | resident | `bert-daemon`, started by the SessionStart hook | building: everything runs on the Mac (below) |
 | Codex desktop app in the hive distro (Stablebeast) | `agent.stablebeast.codex` (profile `codex`) | resident | `bert-daemon`, started by the SessionStart hook | built: bert-helpers#26 + local.bin#15 `bert-codex-setup`; keys made in place, enrolled by bert-pipe#40; live proof with Les |
@@ -184,6 +184,48 @@ entry's position and hash.
 Prove it with Les: a new Codex thread in a git tree says it is a spoke;
 "tell Bert X" queues in `~/.local/share/bert-helpers.codex/outbox/` and
 reaches the hub from `agent.stablebeast.codex`; "ask Bert X" comes back.
+
+### Borrow mode: Coder workspaces (and other ephemeral spaces)
+
+Les ruled on bert-architecture#36 that an ephemeral space enrols **zero**
+times. A Coder workspace rides its parent login's channel instead, which
+on Stablebeast is the Windows login, `agent.stablebeast.host`. The
+template mounts the parent's kit dirs under one directory and declares
+it in the workspace's own `node.json`:
+
+```
+<borrow>/etc    parent's ~/.local/etc/bert-helpers    read-only  (node.json, read-token)
+<borrow>/share  parent's ~/.local/share/bert-helpers  read-write (outbox/, courier.json, answers/)
+```
+
+```json
+{"borrow": "/mnt/bert-parent", "space": {"kind": "coder", "name": "music-tools"},
+ "transport": "courier", "pipe_url": "..."}
+```
+
+`bert-node-setup --borrow /mnt/bert-parent --space coder:<workspace>`
+writes it. It drops any `identity`, `outbox` or key of the space's own,
+then checks the mounts and the parent straight away.
+
+- **Identity**: the parent's, read from `<borrow>/etc/node.json`. The
+  space never names one, so the two can't drift apart.
+  `BERT_NODE_IDENTITY` set to anything else is a failure.
+- **Uplink**: reports queue in the parent's outbox as
+  `<space>.<session>.jsonl`, so a space's files never mix with the
+  parent's or another space's. The parent's courier delivers them with
+  its own key. Every line carries `ws.space`, so the hub can tell spaces
+  that share one identity apart (bert-architecture#45 W1). The parent has
+  to be a courier node; any other transport is refused.
+- **Downlink**: `bert-ask` reads the parent's mailbox with the parent's
+  `read-token`. It stores every answer in the parent's `answers/`, the
+  store shared by everyone who reads that mailbox, so it never drains an
+  answer another reader is waiting for.
+- **Nothing to enrol**: `bert-enrol` refuses. A missing mount, a parent
+  that never ran `bert-node-setup`, a courier that has never drained the
+  share, or a parent without a read key each fails loudly and says which
+  of them it is. The read key is enrolled on the parent login.
+- Session state, workspace names and `hook.log` stay the space's own, in
+  its own `~/.local/share/bert-helpers`.
 
 ### Les's logins: WSL (`lesma`) and the Mac
 

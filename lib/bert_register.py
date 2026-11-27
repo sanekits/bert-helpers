@@ -153,7 +153,50 @@ def set_node(ident, transport, host=None):
     return "\n".join(msgs)
 
 
+def set_borrow(borrow, space):
+    """bert-node-setup --borrow DIR --space KIND:NAME: make this node a
+    space that rides its parent login's channel (Coder row; Les #36: an
+    ephemeral space enrols nothing). node.json gets borrow + space and
+    transport courier; its own identity and outbox are dropped (both are
+    the parent's), and so is any credential here. load_node then checks
+    the mounts and the parent, so a missing one fails now, loudly."""
+    kind, _, name = (space or "").partition(":")
+    msgs = []
+    os.makedirs(bw.KIT_ETC, mode=0o700, exist_ok=True)
+    path = os.path.join(bw.KIT_ETC, "node.json")
+    if not os.path.exists(path):
+        with open(os.path.join(bw.KIT_ROOT, "etc", "node.json.template")) as f:
+            bw.write_json_atomic(path, json.load(f), mode=0o600)
+        msgs.append("node.json: created from the template")
+    with open(path) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict):
+        raise bw.Fail("%s is not a JSON object" % path)
+    for k in ("name", "identity", "outbox"):
+        cfg.pop(k, None)
+    cfg.update(borrow=borrow, space={"kind": kind, "name": name.lower()},
+               transport="courier")
+    bw.write_json_atomic(path, cfg, mode=0o600)
+    msgs.append("node.json: %s" % json.dumps(cfg, sort_keys=True))
+    for cred in ("secret", "token", "read-token"):
+        p = os.path.join(bw.KIT_ETC, cred)
+        if os.path.lexists(p):
+            os.remove(p)
+            msgs.append("deleted %s: a borrowing space holds no credential" % p)
+    checked = bw.load_node()
+    msgs.append("borrowing %s's channel at %s as %s:%s"
+                % (checked["identity"], borrow, kind, name.lower()))
+    return "\n".join(msgs)
+
+
 def main():
+    if sys.argv[1:2] == ["--set-borrow"]:
+        try:
+            print(set_borrow(*sys.argv[2:4]))
+        except (bw.Fail, OSError, ValueError, TypeError) as e:
+            sys.stderr.write("bert-node-setup: %s\n" % e)
+            return 1
+        return 0
     if sys.argv[1:2] == ["--set-node"]:
         try:
             print(set_node(*sys.argv[2:4]))

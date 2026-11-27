@@ -14,7 +14,9 @@ takes it to Bert's hub, as for bert-report. Bert answers into this
 node's mailbox (`kind: answer`, `re: <question id>`). bert-ask polls
 that mailbox with the node's enrolled read key, stores every answer
 under ~/.local/share/bert-helpers/answers/ before acking it, prints the
-one for its question and exits 0.
+one for its question and exits 0. A space that borrows its parent
+login's channel (node.json `borrow`) reads the parent's mailbox and
+shares the parent's answers/ store.
 
 Exit codes:
   0  the answer is on stdout
@@ -137,8 +139,15 @@ class Mailbox:
 
 # ---------------------------------------------------------- local store
 
+# The channel's share (bw.channel_share): this node's own, or in borrow
+# mode the parent login's, so everyone who reads one mailbox stores its
+# answers in one place and nobody drains an answer another reader is
+# waiting for. Set in main() once node.json is loaded.
+STORE = bw.KIT_SHARE
+
+
 def answers_dir():
-    return os.path.join(bw.KIT_SHARE, "answers")
+    return os.path.join(STORE, "answers")
 
 
 def answer_path(qid):
@@ -157,7 +166,7 @@ def stored_answer(qid):
 
 def store_unexpected(env, reason):
     """Append env to unexpected.jsonl once (by id); True if it's new."""
-    path = os.path.join(bw.KIT_SHARE, "unexpected.jsonl")
+    path = os.path.join(STORE, "unexpected.jsonl")
     mid = env.get("id")
     try:
         with open(path) as f:
@@ -169,7 +178,7 @@ def store_unexpected(env, reason):
                     continue
     except FileNotFoundError:
         pass
-    os.makedirs(bw.KIT_SHARE, exist_ok=True)
+    os.makedirs(STORE, exist_ok=True)
     rec = {"stored": bw.utcnow(), "reason": reason, "envelope": env}
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
@@ -199,7 +208,7 @@ def store(env):
         reason = "a second answer to %s" % re_
     if store_unexpected(env, reason):
         return "%s; stored in %s, not acted on" % (
-            reason, os.path.join(bw.KIT_SHARE, "unexpected.jsonl"))
+            reason, os.path.join(STORE, "unexpected.jsonl"))
     return None
 
 
@@ -307,7 +316,9 @@ def main():
     try:
         cfg = bw.load_node()
         node_ident = bw.node_identity(cfg)
-        box = Mailbox(bw.pipe_url(cfg), node_ident, bw.read_key(node_ident))
+        box = Mailbox(bw.pipe_url(cfg), node_ident, bw.read_key(cfg, node_ident))
+        global STORE
+        STORE = bw.channel_share(cfg)
         prune_answers()
         if text is not None:
             sid = bw.session_from_env(cfg)
@@ -320,7 +331,8 @@ def main():
                 die("no session state for %s — did the SessionStart hook run? "
                     "(see %s)" % (sid, os.path.join(bw.KIT_SHARE, "hook.log")))
             line = bw.report_line(st, node_ident, "question", text, thread=a.thread,
-                                  node=a.node, refs=a.ref, want="answer")
+                                  node=a.node, refs=a.ref, want="answer",
+                                  space=cfg.get("space"))
             bw.queue(cfg, line, sid)
             qid = line["id"]
             note("asked Bert (question %s); waiting up to %s" % (qid, fmt_dur(wait)))
