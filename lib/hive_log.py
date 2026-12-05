@@ -417,6 +417,11 @@ def setup(component, verbose=False):
     return log
 
 
+def configured():
+    """True once setup() has run in this process (a tool's die() logs only then)."""
+    return _state["component"] is not None
+
+
 def _reset():
     """Tests only: undo setup()."""
     root = logging.getLogger()
