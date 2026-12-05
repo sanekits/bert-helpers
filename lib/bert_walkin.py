@@ -81,6 +81,18 @@ TRANSPORTS = ("resident", "scheduled", "courier")
 # checked against codex-cli 0.171 on Stablebeast, bert-helpers#26).
 HOSTS = {"claude-code": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID"}
 HOST_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
+# Borrow mode (Coder row, bert-architecture#34; Les #36: ephemeral spaces
+# enrol zero times). node.json `borrow` names a directory holding the
+# parent login's kit dirs, mounted by the space's template:
+#   <borrow>/etc    the parent's ~/.local/etc/bert-helpers (read-only)
+#   <borrow>/share  the parent's ~/.local/share/bert-helpers (read-write)
+# The space posts as the parent's identity through the parent's channel:
+# it queues into the parent's outbox, which the parent's courier drains
+# with its own post key, and it reads the parent's mailbox into the
+# parent's answers store, shared by everyone who reads that mailbox.
+# node.json `space` labels the space in every envelope (ws.space).
+SPACE_KINDS = ("coder",)
+SPACE_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$")
 COURIER_STALE = 180    # seconds: older last_ok means "not delivering" (sec. 3.3 step 4)
 LOCK_TIMEOUT = 1.0     # sec. 1.2: names-file writes take flock with a 1s timeout
 NAMES_FILE = "bert-names.json"
@@ -214,7 +226,62 @@ def load_node():
             raise Fail("%s: outbox %s is outside this profile's %s, so another "
                        "node would deliver it; remove the outbox key"
                        % (path, cfg.get("outbox"), KIT_SHARE))
+    if "borrow" in cfg or "space" in cfg:
+        check_borrow(cfg, path)
     return cfg
+
+
+def check_borrow(cfg, path):
+    """Validate a borrow-mode node.json, or Fail.
+
+    Declared, never inferred: the parent's dirs are used only because
+    node.json says so, and anything missing names who has to fix it.
+    `identity` is the parent's; check_delivery_configured holds it to
+    the identity the parent's courier actually signs with."""
+    b = cfg.get("borrow")
+    if not (isinstance(b, str) and os.path.isabs(b)):
+        raise Fail("%s: borrow must be an absolute directory (the parent "
+                   "login's kit dirs, mounted by the template), got %r"
+                   % (path, b))
+    sp = cfg.get("space")
+    if not (isinstance(sp, dict) and sp.get("kind") in SPACE_KINDS
+            and isinstance(sp.get("name"), str) and SPACE_NAME_RE.match(sp["name"])):
+        raise Fail("%s: borrow mode needs space {\"kind\": %s, \"name\": "
+                   "<lowercase name>}, got %r"
+                   % (path, "|".join(SPACE_KINDS), sp))
+    if "outbox" in cfg:
+        raise Fail("%s: borrow mode queues in the parent's outbox; remove "
+                   "the outbox key" % path)
+    if transport(cfg) != "courier":
+        raise Fail("%s: borrow mode is transport courier (the parent's "
+                   "courier delivers), got %r" % (path, transport(cfg)))
+    etc, share = os.path.join(b, "etc"), os.path.join(b, "share")
+    for d, what, mode in ((etc, "~/.local/etc/bert-helpers", "read-only"),
+                          (share, "~/.local/share/bert-helpers", "read-write")):
+        if not os.path.isdir(d):
+            raise Fail("borrowed channel: %s is not a directory; the space's "
+                       "template must mount the parent login's %s there (%s)"
+                       % (d, what, mode), short="borrowed channel not mounted: %s" % d)
+    ident = cfg.get("identity")
+    if not (isinstance(ident, str) and IDENT_RE.match(ident) and ident.startswith("agent.")):
+        raise Fail("%s: borrow mode needs identity, the parent login's "
+                   "(e.g. agent.stablebeast.host), got %r" % (path, ident))
+
+
+def borrowed(cfg):
+    """True when this node rides its parent login's channel."""
+    return "borrow" in cfg
+
+
+def channel_share(cfg):
+    """The share whose outbox, courier.json, answers and unexpected.jsonl
+    belong to this node's channel: the parent's in borrow mode."""
+    return os.path.join(cfg["borrow"], "share") if borrowed(cfg) else KIT_SHARE
+
+
+def key_dir(cfg):
+    """Where this node's channel keeps its keys."""
+    return os.path.join(cfg["borrow"], "etc") if borrowed(cfg) else KIT_ETC
 
 
 def transport(cfg):
@@ -245,7 +312,11 @@ def node_identity(cfg, env=None):
     else node.json `identity`, else agent.<net-host>.<node>. No random
     parts: an identity nobody can recognize is a failure, not a value."""
     env = os.environ if env is None else env
-    ident = _sanitize(env.get("BERT_NODE_IDENTITY", "")) or cfg.get("identity")
+    override = _sanitize(env.get("BERT_NODE_IDENTITY", ""))
+    if borrowed(cfg) and override and override != cfg["identity"]:
+        raise Fail("BERT_NODE_IDENTITY=%s, but this space borrows %s's "
+                   "channel; unset it" % (override, cfg["identity"]))
+    ident = override or cfg.get("identity")
     if not ident:
         net = _sanitize(env.get("BERT_NET_HOSTNAME", "")) \
             or ("container" if os.path.exists("/.dockerenv") else "self")
@@ -268,6 +339,8 @@ def node_identity(cfg, env=None):
 def outbox_dir(cfg, share=None):
     if share is not None:
         return os.path.join(share, "outbox")
+    if borrowed(cfg):
+        return os.path.join(channel_share(cfg), "outbox")
     out = cfg.get("outbox") or os.path.join(KIT_SHARE, "outbox")
     if out.startswith("~"):
         out = os.path.join(HOME, out[1:].lstrip("/\\"))
@@ -282,10 +355,26 @@ def check_delivery_configured(cfg):
     """
     t = transport(cfg)
     if t == "courier":
-        cj = os.path.join(KIT_SHARE, "courier.json")
+        cj = os.path.join(channel_share(cfg), "courier.json")
         if not os.path.exists(cj):
+            if borrowed(cfg):
+                raise Fail("borrowed channel of %s: %s missing, so the parent's "
+                           "courier has never drained it" % (cfg["identity"], cj),
+                           short="parent's courier has never run: %s" % cj)
             raise Fail("courier node but %s missing: the courier has never "
                        "run against this share" % cj)
+        if borrowed(cfg):
+            try:
+                with open(cj) as f:
+                    signs = json.load(f).get("identity")
+            except (OSError, ValueError, AttributeError) as e:
+                raise Fail("borrowed channel: cannot read %s: %s" % (cj, e))
+            if signs != cfg["identity"]:
+                raise Fail("borrowed channel: the courier draining %s signs as "
+                           "%r, not this space's %s; fix the space's identity"
+                           % (channel_share(cfg), signs, cfg["identity"]),
+                           short="borrowed identity %s != courier's %s"
+                           % (cfg["identity"], signs))
         return
     tok = os.path.join(KIT_ETC, "token")
     try:
@@ -308,7 +397,7 @@ def delivery_warning(cfg):
             return None
         return ("queued; bert-daemon is not running here, so this won't "
                 "reach Bert until it starts")
-    cj = os.path.join(KIT_SHARE, "courier.json")
+    cj = os.path.join(channel_share(cfg), "courier.json")
     try:
         with open(cj) as f:
             last_ok = json.load(f).get("last_ok")
@@ -331,12 +420,13 @@ def pipe_url(cfg):
     return url.rstrip("/")
 
 
-def read_key(node_ident):
-    """The node's enrolled `read` key (KIT_ETC/read-token), or Fail.
+def read_key(cfg, node_ident):
+    """The channel's enrolled `read` key (<key dir>/read-token), or Fail.
 
     Separate from the post key on purpose: a courier node's post key
-    lives on the courier, but whoever asks reads its own answers."""
-    path = os.path.join(KIT_ETC, "read-token")
+    lives on the courier, but whoever asks reads its own answers. In
+    borrow mode it is the parent's, enrolled on the parent login."""
+    path = os.path.join(key_dir(cfg), "read-token")
     try:
         with open(path) as f:
             key = f.read().strip()
@@ -345,6 +435,10 @@ def read_key(node_ident):
     except OSError as e:
         raise Fail("cannot read %s: %s" % (path, e))
     if not key:
+        if borrowed(cfg):
+            raise Fail("no read key at %s: the parent login %s isn't enrolled "
+                       "for reading; run bert-enrol on that login, not here"
+                       % (path, node_ident))
         raise Fail("no read key at %s for %s, so answers can't be collected "
                    "here; run bert-enrol" % (path, node_ident))
     return key
@@ -359,7 +453,11 @@ KEY_LABEL_MAX = 64     # bert-pipe pipe-key.py LABEL_RE: 1-64 printable
 
 def wanted_keys(cfg):
     """[(scope, path)] the node needs on its own disk. A courier node's
-    post key is the courier's (sec. 1.3); everyone who asks reads."""
+    post key is the courier's (sec. 1.3); everyone who asks reads.
+    A borrowing space enrols nothing (Les, #36)."""
+    if borrowed(cfg):
+        raise Fail("this space borrows %s's channel and holds no keys; "
+                   "enrol on that login instead" % cfg["identity"])
     keys = [] if transport(cfg) == "courier" \
         else [("post", os.path.join(KIT_ETC, POST_KEY))]
     return keys + [("read", os.path.join(KIT_ETC, READ_KEY))]
@@ -631,9 +729,14 @@ def queue(cfg, obj, stem):
     """Append obj as one line to outbox/<stem>.jsonl; return the path.
 
     One write() of a whole line opened O_APPEND, so concurrent writers
-    never interleave inside a line."""
+    never interleave inside a line. A borrowing space writes into its
+    parent's outbox, so its files carry the space name
+    (<space>.<stem>.jsonl) and never share one with the parent or
+    another space."""
     out = outbox_dir(cfg)
     os.makedirs(out, exist_ok=True)
+    if borrowed(cfg):
+        stem = "%s.%s" % (cfg["space"]["name"], stem)
     path = os.path.join(out, stem + ".jsonl")
     data = (json.dumps(obj, ensure_ascii=True) + "\n").encode()
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -645,9 +748,11 @@ def queue(cfg, obj, stem):
 
 
 def report_line(state, node_ident, kind, text, thread=None, node=None, refs=None,
-                want=None):
+                want=None, space=None):
     """The outbox line for one session report (sec. 3.3 step 3).
-    want="answer" (bert-ask only) asks the hub to answer a question."""
+    want="answer" (bert-ask only) asks the hub to answer a question.
+    space: node.json `space` (borrow mode), copied into ws.space so the
+    hub can tell spaces that share one identity apart."""
     if kind not in KINDS:
         raise Fail("kind must be one of %s" % "|".join(KINDS))
     if want is not None and (want not in WANTS or kind != "question"):
@@ -670,6 +775,8 @@ def report_line(state, node_ident, kind, text, thread=None, node=None, refs=None
             "ws": {"tree": ws["tree"], "sub": ws.get("sub"), "name": name,
                    "tree_name": tree_name, "path": ws["path"], "root": ws["root"],
                    "host": node_ident, "repo": ws.get("repo", "")}}
+    if space:
+        line["ws"]["space"] = dict(space)
     if thread:
         line["thread"] = thread
     if node:

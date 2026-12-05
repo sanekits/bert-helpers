@@ -77,7 +77,7 @@ def main():
             die("no session state for %s — did the SessionStart hook run? "
                 "(see %s)" % (sid, os.path.join(bw.KIT_SHARE, "hook.log")))
         line = bw.report_line(st, node_ident, kind, text, thread=a.thread,
-                              node=a.node, refs=a.ref)
+                              node=a.node, refs=a.ref, space=cfg.get("space"))
         bw.queue(cfg, line, sid)
         warn = bw.delivery_warning(cfg)
     except bw.Fail as e:
