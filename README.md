@@ -37,6 +37,12 @@ installs it (see **Install** below).
   `courier.json`, `hook.log`, `daemon.log`, `rejected.jsonl`, and
   `bert-ask`'s `answers/<question id>.json` (kept 30 days) and
   `unexpected.jsonl`.
+- `lib/hive_log.py` and `bin/hive-log`: the hive logging standard
+  (see **Logging** below). The kit puts `lib/` on `PYTHONPATH`, so any
+  hive repo's Python can `import hive_log`.
+- `~/.local/etc/hive/log.conf`: `host=`, `user=`, `dir=` for this HOME's
+  logs (`hive-log setup`); `~/.local/state/hive/verbose/<component>`:
+  a `hive-log verbose` expiry.
 - `lib/bert_codex.py`: registers the walk-in with Codex (run by the
   kit's `bert-codex-setup`; see **Codex** below).
 - `BERT_HELPERS_PROFILE=<p>`: a second node in the same login, with its
@@ -219,7 +225,54 @@ exits at once, so stage 2 can go first.)
 - `bert-enrol`: make this node's missing post/read keys and print the
   keyring lines to send Bert. No arguments.
 - `bert-daemon [--once] [--share DIR] [--token-file FILE]`.
+- `hive-log ...`: see **Logging**.
 - `bert-helpers-help`: one line per tool (from the kit).
+
+## Logging
+
+The hive logging standard (sanekits/bert-architecture#51, design
+`plans/hive-logging-design.md`; section numbers below refer to it).
+Python components configure stdlib `logging` once and then use it
+plainly:
+
+```python
+import logging, hive_log
+log = logging.getLogger("bert-drive")
+
+def main():
+    hive_log.setup("bert-drive", verbose=args.verbose)   # first thing, once
+    with hive_log.job(log, "pass", pass_id=pid) as j:     # start + end lines
+        log.info("task launched", extra=hive_log.kv(task=t.id, pr=t.pr))
+        j.set(launched=3)                                 # end-line fields
+```
+
+- A line is `time level host component message key=value ...`, with New
+  York time (`2026-11-28T15:23:04.117-05:00`). It goes to
+  `<dir>/<component>-<New York date>.log`, appended with one `os.write`,
+  and WARNING and up also go to stderr. Lines are redacted (§7), then
+  capped at 8 KiB with `truncated=<bytes>`.
+- Levels (§2): ERROR = it failed; WARNING = degraded, continuing; INFO =
+  every state change (the default); DEBUG = request detail, verbose only.
+- `job()` writes `<name> start`, and `<name> end outcome=ok|error|aborted
+  ms=...` from a `finally`. An uncaught exception is logged at ERROR with
+  `exc=` and re-raised. `j.set(outcome="aborted", stage=..., reason=...)`
+  marks a failure the code caught itself.
+- Nothing falls back. A missing `log.conf`, a missing or unwritable `dir`
+  (an unmounted store), a missing tz database or a bad `HIVE_LOG_LEVEL`
+  stops `setup()` with a message naming the fix.
+- Shell scripts: `hive-log <component> <level> <message> [key=value ...]`.
+- Once per HOME: `hive-log setup --host <hive name> --user <name> --dir
+  <path>`. On Stablebeast `dir` is `/srv/hive-log/stablebeast/<user>`; on a
+  host that ships it is `~/.local/state/hive/log` (add `--create`).
+- Verbose (§2.1): `--verbose` where a CLI has it, `HIVE_LOG_LEVEL=DEBUG`
+  for one run, or `hive-log verbose <component> [--for 2h]` for timer
+  and daemon jobs (max 24h, `--off` to end early). The run's first line
+  is a WARNING saying so.
+- Readers (§8): `hive-log scan [--store /srv/hive-log] [--since 2h]
+  [--level WARNING] [--host H] [--component C] [key=value ...]`.
+- Retention (§5.3): `hive-log prune --store /srv/hive-log` (180 days);
+  `hive-log prune` on a shipping host (14 days, only what the last
+  successful ship covered).
 
 ## Asking Bert
 
@@ -270,4 +323,5 @@ malformed lines to `rejected.jsonl`.
 
 ```sh
 python3 -m unittest discover -s tests
+bash tests/append-drvfs.sh      # Stablebeast only: appends through the C: mount (§5.1)
 ```

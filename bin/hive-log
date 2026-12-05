@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""hive-log: the hive logging standard from the shell (bert-architecture#51).
+
+  hive-log <component> <level> <message> [key=value ...]   write one line
+  hive-log setup --host <name> --user <name> --dir <path> [--create] [--force]
+  hive-log verbose <component> [--for 2h | --off]
+  hive-log scan [--store DIR] [--since 2h|ISO] [--level WARNING]
+                [--host H] [--component C] [key=value ...]
+  hive-log prune [--store DIR]
+
+Levels: DEBUG, INFO, WARNING, ERROR. `setup` writes
+~/.local/etc/hive/log.conf, once per HOME. `verbose` turns DEBUG on for a
+timer- or daemon-driven component until it expires (default 2h, max 24h).
+`scan` prints matching lines from the store in time order (default
+/srv/hive-log). `prune` with --store deletes store day files older than
+180 days; without it, it deletes this HOME's local day files older than 14
+days that the last successful ship covered, and nothing if no ship is on
+record.
+"""
+
+import argparse
+import logging
+import os
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.realpath(__file__))), "lib"))
+import hive_log  # noqa: E402
+
+COMMANDS = ("setup", "verbose", "scan", "prune")
+
+
+def die(msg):
+    sys.stderr.write("hive-log: %s\n" % msg)
+    sys.exit(1)
+
+
+def parse_kvs(items):
+    out = []
+    for item in items:
+        k, sep, v = item.partition("=")
+        if not sep or not k:
+            die("%r is not key=value" % item)
+        out.append((k, v))
+    return out
+
+
+def cmd_write(argv):
+    ap = argparse.ArgumentParser(prog="hive-log <component>",
+                                 description="Write one log line.")
+    ap.add_argument("component")
+    ap.add_argument("level", choices=hive_log.LEVELS)
+    ap.add_argument("message")
+    ap.add_argument("fields", nargs="*", metavar="key=value")
+    a = ap.parse_args(argv)
+    fields = dict(parse_kvs(a.fields))
+    try:
+        extra = hive_log.kv(**fields)
+    except ValueError as e:
+        die(str(e))
+    hive_log.setup(a.component)
+    logging.getLogger(a.component).log(getattr(logging, a.level), a.message, extra=extra)
+
+
+def cmd_setup(argv):
+    ap = argparse.ArgumentParser(prog="hive-log setup",
+                                 description="Write ~/.local/etc/hive/log.conf for this HOME.")
+    ap.add_argument("--host", required=True, help="the hive's name for this machine (bert-vm, stablebeast, ...)")
+    ap.add_argument("--user", required=True, help="hive, jenny, lesma, ...")
+    ap.add_argument("--dir", required=True,
+                    help="where this HOME's day files go: /srv/hive-log/<host>/<user> in the store, "
+                         "or ~/.local/state/hive/log on a host that ships")
+    ap.add_argument("--create", action="store_true",
+                    help="create --dir (0700) if missing; for a shipping host's local dir, never the store")
+    ap.add_argument("--force", action="store_true", help="replace a log.conf that has other values")
+    a = ap.parse_args(argv)
+    d = os.path.abspath(os.path.expanduser(a.dir))
+    if a.create and not os.path.isdir(d):
+        os.makedirs(d, mode=0o700)
+        print("created %s" % d)
+    path, changed = hive_log.write_conf(a.host, a.user, d, force=a.force)
+    print("%s %s" % ("wrote" if changed else "unchanged:", path))
+
+
+def cmd_verbose(argv):
+    ap = argparse.ArgumentParser(prog="hive-log verbose",
+                                 description="Turn DEBUG on for a component's next runs, with an expiry.")
+    ap.add_argument("component")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--for", dest="duration", default="2h", help="<n>s|m|h|d, at most 24h (default 2h)")
+    g.add_argument("--off", action="store_true")
+    a = ap.parse_args(argv)
+    if a.off:
+        gone = hive_log.clear_verbose(a.component)
+        print("verbose %s for %s" % ("off" if gone else "was not on", a.component))
+        return
+    until = hive_log.set_verbose(a.component, hive_log.parse_duration(a.duration))
+    print("verbose logging ON for %s until %s: its next runs write DEBUG; this is a lot of text"
+          % (a.component, until.isoformat(timespec="seconds")))
+
+
+def cmd_scan(argv):
+    ap = argparse.ArgumentParser(prog="hive-log scan", description="Print matching store lines in time order.")
+    ap.add_argument("--store", default=hive_log.STORE_DEFAULT)
+    ap.add_argument("--since", help="<n>m|h|d, or an ISO time (no offset = New York)")
+    ap.add_argument("--level", choices=hive_log.LEVELS, default="INFO", help="this level and up")
+    ap.add_argument("--host")
+    ap.add_argument("--component")
+    ap.add_argument("match", nargs="*", metavar="key=value")
+    a = ap.parse_args(argv)
+    since = hive_log.parse_since(a.since) if a.since else None
+    bad = {}
+    for line in hive_log.scan(a.store, since=since, level=a.level, host=a.host,
+                              component=a.component, match=parse_kvs(a.match), bad=bad):
+        print(line)
+    for path, n in sorted(bad.items()):
+        sys.stderr.write("hive-log scan: %s: %d line(s) not in the standard format, skipped\n"
+                         % (path, n))
+
+
+def cmd_prune(argv):
+    ap = argparse.ArgumentParser(prog="hive-log prune", description="Delete old day files.")
+    ap.add_argument("--store", help="prune the common store at this path (180 days)")
+    a = ap.parse_args(argv)
+    log = hive_log.setup("hive-log")
+    if a.store:
+        if not os.path.isdir(a.store):
+            die("store %s does not exist (is it mounted?)" % a.store)
+        victims = hive_log.prunable(a.store, hive_log.STORE_KEEP_DAYS)
+        scope = "store"
+    else:
+        shipped = hive_log.last_ship_date()
+        if shipped is None:
+            log.info("prune skipped: no successful ship on record",
+                     extra=hive_log.kv(state=hive_log.ship_ok_path()))
+            print("no successful ship on record (%s); nothing pruned" % hive_log.ship_ok_path())
+            return
+        victims = hive_log.prunable(hive_log.read_conf()["dir"], hive_log.LOCAL_KEEP_DAYS,
+                                    before_date=shipped)
+        scope = "local"
+    for path in victims:
+        os.unlink(path)
+        log.info("day file pruned", extra=hive_log.kv(scope=scope, path=path))
+    log.info("prune done", extra=hive_log.kv(scope=scope, deleted=len(victims)))
+    print("%d day file(s) pruned (%s)" % (len(victims), scope))
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "setup":
+            cmd_setup(rest)
+        elif cmd == "verbose":
+            cmd_verbose(rest)
+        elif cmd == "scan":
+            cmd_scan(rest)
+        elif cmd == "prune":
+            cmd_prune(rest)
+        else:
+            cmd_write(argv)
+    except hive_log.HiveLogError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
